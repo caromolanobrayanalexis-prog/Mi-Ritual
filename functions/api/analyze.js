@@ -1,5 +1,6 @@
 const text = { type: "STRING" };
 const number = { type: "NUMBER" };
+const MODELS = ["gemini-3.5-flash-lite", "gemini-2.5-flash-lite"];
 
 const responseSchema = {
   type: "OBJECT",
@@ -12,6 +13,9 @@ const responseSchema = {
     caution: text,
     suggestion: text,
     calories: number,
+    protein: number,
+    carbs: number,
+    fat: number,
     sugar: number,
     sodium: number,
     serving: text,
@@ -34,7 +38,10 @@ function respond(body, status, origin) {
 function allowedOrigin(request, env) {
   const origin = request.headers.get("Origin");
   if (!origin) return "";
-  const allowed = new Set([new URL(request.url).origin, ...(env.ALLOWED_ORIGINS || "").split(",").map((entry) => entry.trim()).filter(Boolean)]);
+  const allowed = new Set([
+    new URL(request.url).origin,
+    ...(env.ALLOWED_ORIGINS || "").split(",").map((entry) => entry.trim()).filter(Boolean),
+  ]);
   return allowed.has(origin) ? origin : null;
 }
 
@@ -51,6 +58,102 @@ export function onRequestOptions({ request, env }) {
       Vary: "Origin",
     },
   });
+}
+
+export function buildVisionPrompt(kind, allergies) {
+  if (kind === "plate") {
+    return `Eres un nutricionista informativo y cálido. Observa con detalle SOLO la imagen del plato o bebida.
+1. Identifica cada alimento o bebida VISIBLE y colócalos en "visible".
+2. Evalúa si el plato está equilibrado: en "verdict" usa "bien" si tiene buen balance (proteína + vegetales/fibra + porción moderada), "ajustar" si falta proteína o verdura o hay exceso de harinas/fritura/azúcar, "precaucion" si contiene claramente algo incompatible con las alergias declaradas (${allergies || "ninguna indicada"}), o "sin_datos" si la foto no es comida o está muy borrosa.
+3. En "missing" di concretamente qué le hace falta sumar.
+4. En "caution" di qué convendría reducir o dejar aparte (sin prohibiciones extremas ni lenguaje de culpa).
+5. En "suggestion" da una idea práctica para complementar o elegir mejor la próxima vez.
+6. Estima "calories" (kcal aproximadas), "protein" (g), "carbs" (g de carbohidratos) y "fat" (g de grasas) solo si la foto lo permite; si no, -1. "sugar" y "sodium" = -1. "serving" = "Plato o bebida fotografiada".
+Responde en español claro, breve y realista, sin promesas médicas.`;
+  }
+  return `Eres un asistente informativo experto en tablas nutricionales, sellos frontales de advertencia (Colombia/LatAm) e ingredientes de alimentos y bebidas.
+Extrae SOLO texto legible de las imágenes.
+- En "visible" incluye únicamente ingredientes o sellos de advertencia que realmente se puedan leer.
+- "calories" (kcal), "protein" (g), "carbs" (g), "fat" (g), "sugar" (g de azúcar) y "sodium" (mg) por porción: devuelve -1 si cada dato no se ve.
+- "serving": porción visible o "No legible".
+- Alergias declaradas por la persona: ${allergies || "ninguna indicada"}.
+- Reglas de "verdict":
+  * "precaucion": si algún ingrediente visible coincide con una alergia declarada (advierte claramente NO consumirlo si tiene esa alergia confirmada), o tiene múltiples sellos de exceso críticos (azúcar >= 22 g o sodio >= 800 mg por porción).
+  * "sin_datos": si la foto es borrosa, no es una etiqueta o no permite leer datos clave. Nunca declares "seguro" algo ilegible.
+  * "ajustar": si azúcar >= 10 g o sodio >= 400 mg por porción, o tiene edulcorantes/ultraprocesados frecuentes.
+  * "bien": si los datos legibles son favorables y sin alertas de alergia; aclara que depende de la porción y el contexto.
+No inventes números ni des autorización médica. Responde en español, directo, cálido y fácil de entender.`;
+}
+
+function resolveTargetUrls(model, apiKey, baseUrl) {
+  const cleanBase = (baseUrl || "").trim().replace(/\/+$/, "");
+  if (cleanBase) {
+    if (cleanBase.includes("aiplatform.googleapis.com")) {
+      const root = cleanBase.includes("/publishers/google") ? cleanBase : `${cleanBase}/v1beta1/publishers/google`;
+      return [`${root}/models/${model}:generateContent`];
+    }
+    const root = /\/v1(beta|alpha)?$/i.test(cleanBase) ? cleanBase : `${cleanBase}/v1beta`;
+    return [`${root}/models/${model}:generateContent`];
+  }
+  const studio = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+  const vertexExpress = `https://aiplatform.googleapis.com/v1beta1/publishers/google/models/${model}:generateContent`;
+  // Google issues AQ.-prefixed keys for both AI Studio and Vertex AI Express Mode.
+  return apiKey.startsWith("AQ.") ? [studio, vertexExpress] : [studio];
+}
+
+export async function runGeminiAnalysis({ apiKey, kind, match, extraMatch, allergies, preferredModel, baseUrl = "" }) {
+  const prompt = buildVisionPrompt(kind, allergies);
+  const models = preferredModel ? [preferredModel, ...MODELS.filter((m) => m !== preferredModel)] : MODELS;
+  const parts = [
+    { text: prompt },
+    { inlineData: { mimeType: `image/${match[1]}`, data: match[2] } },
+    ...(extraMatch ? [{ inlineData: { mimeType: `image/${extraMatch[1]}`, data: extraMatch[2] } }] : []),
+  ];
+
+  let lastStatus = 502;
+  for (const model of models) {
+    const urls = resolveTargetUrls(model, apiKey, baseUrl);
+    for (const url of urls) {
+      const gemini = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+        body: JSON.stringify({
+          contents: [{ role: "user", parts }],
+          generationConfig: { responseMimeType: "application/json", responseSchema, temperature: 0.2, maxOutputTokens: 900 },
+        }),
+      });
+      if (gemini.ok) {
+        const envelope = await gemini.json();
+        const resultText = envelope?.candidates?.[0]?.content?.parts?.find((part) => typeof part.text === "string")?.text;
+        if (!resultText) return { status: 502, body: { error: "No analysis returned" } };
+        const data = JSON.parse(resultText);
+        if (!data || !["bien", "ajustar", "precaucion", "sin_datos"].includes(data.verdict)) {
+          return { status: 502, body: { error: "Malformed analysis" } };
+        }
+        if (kind === "label" && allergies) {
+          const visible = Array.isArray(data.visible) ? data.visible.join(" ").toLocaleLowerCase("es") : "";
+          const matches = allergies
+            .toLocaleLowerCase("es")
+            .split(/[,;]+/)
+            .map((item) => item.trim())
+            .filter((item) => item.length > 2 && visible.includes(item));
+          if (matches.length) {
+            data.verdict = "precaucion";
+            data.caution = `Los ingredientes visibles mencionan ${matches.join(", ")}. Si tienes una alergia confirmada, no lo consumas y verifica la etiqueta original.`;
+          } else if (!visible && data.verdict === "bien") {
+            data.verdict = "sin_datos";
+            data.caution = "No se pudieron confirmar los ingredientes para revisar tus alergias. Verifica la etiqueta original.";
+          }
+        }
+        return { status: 200, body: { ...data, model } };
+      }
+      lastStatus = gemini.status;
+      // Retry next endpoint only on auth/host mismatch (401/403/404).
+      if (![401, 403, 404].includes(gemini.status)) break;
+    }
+    if (![400, 401, 403, 404].includes(lastStatus)) break;
+  }
+  return { status: lastStatus === 429 ? 429 : 502, body: { error: lastStatus === 429 ? "Rate limited" : "AI request failed" } };
 }
 
 export async function onRequestPost({ request, env }) {
@@ -81,44 +184,17 @@ export async function onRequestPost({ request, env }) {
   }
   const allergies = typeof input.allergies === "string" ? input.allergies.slice(0, 180).replace(/[<>]/g, "") : "";
 
-  const prompt = kind === "plate"
-    ? "Eres un asistente informativo de alimentación. Observa SOLO la imagen del plato. Identifica alimentos VISIBLES, componentes que podrían faltar (p. ej. vegetales o proteína) y un ajuste razonable. No presupongas cantidad exacta, ingredientes ocultos ni enfermedades. calories es APROXIMADO solo si la foto lo permite; si no, -1. sugar y sodium = -1. serving = 'Plato fotografiado'. Si la foto no es de comida o es ambigua, verdict = sin_datos y confidence = baja. Nunca digas que una comida está prohibida. Responde en español, breve, cálido y sin promesas médicas."
-    : `Eres un asistente informativo que lee etiquetas de alimentos y bebidas. Extrae SOLO texto legible de tabla e ingredientes; en visible incluye únicamente ingredientes que realmente se puedan leer, no el nombre del producto. calories por porción, sugar en g por porción y sodium en mg por porción: -1 si cada dato no se ve. serving debe ser la porción visible o 'No legible'. Alergias declaradas: ${allergies || "ninguna indicada"}. Si un ingrediente visible coincide con una alergia declarada, verdict = precaucion y advierte que NO lo consuma si tiene esa alergia confirmada. Si la etiqueta es borrosa o los ingredientes no son visibles, verdict = sin_datos; nunca digas 'seguro'. Con datos suficientes y sin alergias, si azúcar >= 15 g o sodio >= 600 mg por porción, verdict = ajustar; si no, verdict = bien, siempre con 'depende de tu porción y contexto'. No inventes datos ni des autorización médica. Responde en español y breve.`;
-
   try {
-    const gemini = await fetch("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-goog-api-key": env.GEMINI_API_KEY },
-      body: JSON.stringify({
-        contents: [{
-          role: "user",
-          parts: [
-            { text: prompt },
-            { inlineData: { mimeType: `image/${match[1]}`, data: match[2] } },
-            ...(extraMatch ? [{ inlineData: { mimeType: `image/${extraMatch[1]}`, data: extraMatch[2] } }] : []),
-          ],
-        }],
-        generationConfig: { responseMimeType: "application/json", responseSchema, temperature: 0.2, maxOutputTokens: 850 },
-      }),
+    const result = await runGeminiAnalysis({
+      apiKey: env.GEMINI_API_KEY,
+      kind,
+      match,
+      extraMatch,
+      allergies,
+      preferredModel: env.GEMINI_MODEL || "",
+      baseUrl: env.GEMINI_BASE_URL || "",
     });
-    if (!gemini.ok) return respond({ error: gemini.status === 429 ? "Rate limited" : "AI request failed" }, gemini.status === 429 ? 429 : 502, origin);
-    const envelope = await gemini.json();
-    const resultText = envelope?.candidates?.[0]?.content?.parts?.find((part) => typeof part.text === "string")?.text;
-    if (!resultText) return respond({ error: "No analysis returned" }, 502, origin);
-    const data = JSON.parse(resultText);
-    if (!data || !["bien", "ajustar", "precaucion", "sin_datos"].includes(data.verdict)) return respond({ error: "Malformed analysis" }, 502, origin);
-    if (kind === "label" && allergies) {
-      const visible = Array.isArray(data.visible) ? data.visible.join(" ").toLocaleLowerCase("es") : "";
-      const matches = allergies.toLocaleLowerCase("es").split(/[,;]+/).map((item) => item.trim()).filter((item) => item.length > 2 && visible.includes(item));
-      if (matches.length) {
-        data.verdict = "precaucion";
-        data.caution = `Los ingredientes visibles mencionan ${matches.join(", ")}. Si tienes una alergia confirmada, no lo consumas y verifica la etiqueta original.`;
-      } else if (!visible && data.verdict === "bien") {
-        data.verdict = "sin_datos";
-        data.caution = "No se pudieron confirmar los ingredientes para revisar tus alergias. Verifica la etiqueta original.";
-      }
-    }
-    return respond(data, 200, origin);
+    return respond(result.body, result.status, origin);
   } catch {
     return respond({ error: "AI unavailable" }, 502, origin);
   }
