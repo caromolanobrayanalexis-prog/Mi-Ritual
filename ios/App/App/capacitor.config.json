@@ -1,0 +1,13 @@
+{
+	"appId": "com.miritual.app",
+	"appName": "Mi Ritual",
+	"webDir": "dist",
+	"packageClassList": [
+		"AppPlugin",
+		"CAPCameraPlugin",
+		"FilesystemPlugin",
+		"LocalNotificationsPlugin",
+		"SharePlugin",
+		"CapacitorPedometerPlugin"
+	]
+}
