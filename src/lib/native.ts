@@ -154,6 +154,66 @@ export async function scheduleNativeSnooze(at: number) {
   });
 }
 
+export type DevicePermState = "granted" | "denied" | "prompt" | "unsupported";
+
+export async function checkNotificationStatus(): Promise<{ display: DevicePermState; exact: DevicePermState }> {
+  if (isNativeApp()) {
+    try {
+      const perm = await LocalNotifications.checkPermissions();
+      const display: DevicePermState = perm.display === "granted" ? "granted" : perm.display === "denied" ? "denied" : "prompt";
+      if (Capacitor.getPlatform() === "android") {
+        const exact = await LocalNotifications.checkExactNotificationSetting();
+        return {
+          display,
+          exact: exact.exact_alarm === "granted" ? "granted" : exact.exact_alarm === "denied" ? "denied" : "prompt",
+        };
+      }
+      return { display, exact: "granted" };
+    } catch {
+      return { display: "unsupported", exact: "unsupported" };
+    }
+  }
+  if (typeof window === "undefined" || !("Notification" in window)) {
+    return { display: "unsupported", exact: "unsupported" };
+  }
+  const status = Notification.permission;
+  return {
+    display: status === "granted" ? "granted" : status === "denied" ? "denied" : "prompt",
+    exact: "unsupported",
+  };
+}
+
+export async function requestNotificationPermission(): Promise<DevicePermState> {
+  if (isNativeApp()) {
+    const result = await LocalNotifications.requestPermissions();
+    return result.display === "granted" ? "granted" : result.display === "denied" ? "denied" : "prompt";
+  }
+  if (typeof window === "undefined" || !("Notification" in window)) return "unsupported";
+  if (Notification.permission === "granted") return "granted";
+  const result = await Notification.requestPermission();
+  return result === "granted" ? "granted" : result === "denied" ? "denied" : "prompt";
+}
+
+export function showSystemWebNotification(title: string, body: string) {
+  if (isNativeApp() || typeof window === "undefined" || !("Notification" in window)) return;
+  if (Notification.permission !== "granted") return;
+  try {
+    new Notification(title, {
+      body,
+      icon: "/icon-192.png",
+      badge: "/icon-192.png",
+      tag: `miritual-${title}`,
+    });
+  } catch {
+    // Some mobile browsers require ServiceWorkerRegistration.showNotification.
+    if ("serviceWorker" in navigator) {
+      void navigator.serviceWorker.ready
+        .then((reg) => reg.showNotification(title, { body, icon: "/icon-192.png" }))
+        .catch(() => undefined);
+    }
+  }
+}
+
 export async function openExactAlarmSettings() {
   if (!isNativeApp() || Capacitor.getPlatform() !== "android") return;
   await LocalNotifications.changeExactNotificationSetting();

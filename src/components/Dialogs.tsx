@@ -1,26 +1,45 @@
-import { useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from "react";
+import { useState, type FormEvent, type ReactNode } from "react";
 import {
+  Activity,
+  Award,
   Bell,
   CalendarDays,
+  Camera,
   Check,
   CheckCircle2,
   ChevronRight,
   Clock3,
-  Copy,
-  Download,
+  Columns2,
+  Droplets,
+  Flame,
   Info,
   LockKeyhole,
+  Moon,
+  Plus,
+  Ruler,
+  Search,
   Settings2,
   ShoppingBasket,
+  SlidersHorizontal,
   Smartphone,
-  Upload,
+  Sparkles,
+  TrendingDown,
+  TrendingUp,
   Utensils,
   ShieldCheck,
   UserRound,
   X,
 } from "lucide-react";
-import { loadAccounts, type AppState, type Recipe } from "../lib/ritual";
+import { loadAccounts, type AppState, type MealCategory, type MealLog, type Recipe } from "../lib/ritual";
 import { recipeName } from "../lib/pantry";
+import {
+  MEAL_CATEGORIES,
+  QUICK_FOODS_CO,
+  computeHydrationProgressImpact,
+  computeSleepProgressImpact,
+  computeStreakAndHeatmap,
+} from "../lib/insights";
+import type { DevicePermState } from "../lib/native";
 
 export type ProfileFormValues = {
   u: string;
@@ -217,8 +236,12 @@ export function AlertsDialog({
   state,
   isNative,
   isAndroid,
+  notifPerm,
+  exactPerm,
   onSave,
   onToggleNative,
+  onRequestNotifPerm,
+  onTestAlert,
   onExportCalendar,
   onOpenExactSettings,
   onClose,
@@ -226,8 +249,12 @@ export function AlertsDialog({
   state: AppState;
   isNative: boolean;
   isAndroid: boolean;
+  notifPerm: DevicePermState;
+  exactPerm: DevicePermState;
   onSave: (values: AlertFormValues) => void;
   onToggleNative: () => void;
+  onRequestNotifPerm: () => void;
+  onTestAlert: () => void;
   onExportCalendar: () => void;
   onOpenExactSettings: () => void;
   onClose: () => void;
@@ -268,11 +295,50 @@ export function AlertsDialog({
       </form>
       <div className="notification-control">
         <div className="notification-control-icon"><Bell size={18} /></div>
-        <div className="notification-control-copy"><strong>{isNative ? (state.al.nativeOn ? "Avisos de este dispositivo activos" : "Avisos con pantalla bloqueada") : "Añade los horarios a tu calendario"}</strong><span>{isNative ? "Se programan localmente en el teléfono, sin servidor." : "El navegador mantiene avisos solo mientras está abierto. Usa el archivo de calendario para alarmas externas."}</span></div>
-        {isNative ? <button className={`button ${state.al.nativeOn ? "button-outline" : "button-primary"}`} onClick={onToggleNative}>{state.al.nativeOn ? "Desactivar" : "Activar"}</button> : <button className="button button-outline" onClick={onExportCalendar}><CalendarDays size={15} /> Exportar .ics</button>}
+        <div className="notification-control-copy">
+          <strong>
+            {isNative
+              ? (state.al.nativeOn ? "Alarmas nativas activas ✓" : "Permitir alarmas con pantalla bloqueada")
+              : notifPerm === "granted"
+                ? "Notificaciones permitidas ✓"
+                : notifPerm === "denied"
+                  ? "Notificaciones bloqueadas en el navegador"
+                  : "Activar permiso de notificaciones"}
+          </strong>
+          <span>
+            {isNative
+              ? "Solicita el permiso de notificaciones del teléfono y programa tus horarios localmente."
+              : notifPerm === "denied"
+                ? "Habilítalas desde el candado o ajustes del navegador para recibir los avisos."
+                : "Autoriza las notificaciones para que tus alarmas de agua, pausas y ayuno suenen y aparezcan."}
+          </span>
+        </div>
+        {isNative ? (
+          <button type="button" className={`button ${state.al.nativeOn ? "button-outline" : "button-primary"}`} onClick={onToggleNative}>
+            {state.al.nativeOn ? "Desactivar" : "Permitir y activar"}
+          </button>
+        ) : notifPerm !== "granted" && notifPerm !== "unsupported" ? (
+          <button type="button" className="button button-primary" onClick={onRequestNotifPerm}>
+            Permitir
+          </button>
+        ) : (
+          <button type="button" className="button button-outline" onClick={onTestAlert}>
+            Probar aviso
+          </button>
+        )}
       </div>
-      {isNative && <div className="native-permission-note"><Info size={14} /><span>El sistema puede pedir permiso para notificaciones. Android puede retrasar avisos si no autorizas alarmas exactas o si el modo de ahorro está activo.</span>{isAndroid && <button className="text-button" onClick={onOpenExactSettings}><Settings2 size={14} /> Ajustar alarmas exactas</button>}</div>}
-      <div className="dialog-bottom-actions"><button className="text-button" onClick={onExportCalendar}><CalendarDays size={15} /> Descargar calendario .ics</button><button className="text-button" onClick={onClose}>Cerrar <ChevronRight size={15} /></button></div>
+      {isNative && isAndroid && exactPerm !== "granted" && (
+        <div className="native-permission-note">
+          <Info size={14} />
+          <span>Para que las alarmas suenen a la hora exacta con la pantalla bloqueada en Android 12+, autoriza «Alarmas y recordatorios».</span>
+          <button type="button" className="text-button" onClick={onOpenExactSettings}><Settings2 size={14} /> Dar permiso exacto</button>
+        </div>
+      )}
+      <div className="dialog-bottom-actions">
+        <button type="button" className="text-button" onClick={onTestAlert}><Bell size={15} /> Probar alarma ahora</button>
+        <button type="button" className="text-button" onClick={onExportCalendar}><CalendarDays size={15} /> Guardar en calendario (.ics)</button>
+        <button type="button" className="text-button" onClick={onClose}>Cerrar <ChevronRight size={15} /></button>
+      </div>
     </ModalFrame>
   );
 }
@@ -308,115 +374,558 @@ export function RecipeDialog({ recipe, pantry, onAdd, onClose }: { recipe: Recip
   );
 }
 
-const APK_COMMANDS = `npm install\nnpm run build\nnpx cap sync android\ncd android && ./gradlew assembleDebug`;
-
 export function InstallDialog({
-  canPromptInstall,
   isStandalone,
-  onTriggerInstall,
-  onDownloadBackup,
-  onImportBackup,
-  onCopyText,
   onClose,
 }: {
-  canPromptInstall: boolean;
   isStandalone: boolean;
-  onTriggerInstall: () => void;
-  onDownloadBackup: () => void;
-  onImportBackup: (file: File) => void;
-  onCopyText: (text: string, message: string) => void;
   onClose: () => void;
 }) {
-  const backupInputRef = useRef<HTMLInputElement>(null);
   const ua = typeof navigator !== "undefined" ? navigator.userAgent : "";
   const isIOS = /iPhone|iPad|iPod/i.test(ua);
+  const [device, setDevice] = useState<"android" | "iphone">(isIOS ? "iphone" : "android");
 
-  function handleBackupChange(event: ChangeEvent<HTMLInputElement>) {
-    const file = event.target.files?.[0];
-    event.target.value = "";
-    if (file) onImportBackup(file);
+  return (
+    <ModalFrame title="Pon Mi Ritual en tu celular" eyebrow="GUÍA RÁPIDA" onClose={onClose} className="install-dialog">
+      <p className="dialog-intro">
+        Agrega Mi Ritual a la pantalla de inicio de tu celular en menos de un minuto. Quedará con su ícono de amanecer y abrirá como una app normal.
+      </p>
+
+      {isStandalone && (
+        <div className="install-status-ready">
+          <CheckCircle2 size={17} />
+          <span>Ya estás usando Mi Ritual desde tu pantalla de inicio.</span>
+        </div>
+      )}
+
+      <div className="dialog-tabs" role="tablist" aria-label="Tipo de celular">
+        <button type="button" role="tab" aria-selected={device === "android"} className={`dialog-tab ${device === "android" ? "active" : ""}`} onClick={() => setDevice("android")}>
+          <Smartphone size={15} /> Android (Chrome)
+        </button>
+        <button type="button" role="tab" aria-selected={device === "iphone"} className={`dialog-tab ${device === "iphone" ? "active" : ""}`} onClick={() => setDevice("iphone")}>
+          <Smartphone size={15} /> iPhone (Safari)
+        </button>
+      </div>
+
+      {device === "android" ? (
+        <div className="phone-guide-card">
+          <div className="phone-mockup" aria-hidden="true">
+            <div className="phone-bar">
+              <span>miritual</span>
+              <b className="phone-tap-dot">⋮</b>
+            </div>
+            <div className="phone-menu-pop">
+              <span>Nueva pestaña</span>
+              <span className="phone-menu-active">＋ Agregar a pantalla principal</span>
+              <span>Compartir</span>
+            </div>
+            <div className="phone-home-preview">
+              <img src="/icon.svg" alt="" />
+              <small>Mi Ritual</small>
+            </div>
+          </div>
+          <ol className="phone-steps">
+            <li><strong>Abre en Google Chrome</strong><span>Asegúrate de tener esta página abierta en Chrome desde tu Android.</span></li>
+            <li><strong>Toca los tres puntos <b>⋮</b></strong><span>Están en la esquina superior derecha del navegador.</span></li>
+            <li><strong>Toca «Agregar a pantalla principal»</strong><span>O «Instalar aplicación» si aparece esa opción, y confirma en <b>Agregar</b>.</span></li>
+          </ol>
+        </div>
+      ) : (
+        <div className="phone-guide-card">
+          <div className="phone-mockup" aria-hidden="true">
+            <div className="phone-home-preview phone-home-ios">
+              <img src="/icon.svg" alt="" />
+              <small>Mi Ritual</small>
+            </div>
+            <div className="phone-menu-pop">
+              <span>Copiar enlace</span>
+              <span className="phone-menu-active">⊞ Agregar a inicio</span>
+              <span>Agregar a favoritos</span>
+            </div>
+            <div className="phone-bar phone-bar-bottom">
+              <span>‹</span>
+              <span>›</span>
+              <b className="phone-tap-dot">↑</b>
+              <span>▢</span>
+            </div>
+          </div>
+          <ol className="phone-steps">
+            <li><strong>Abre en Safari</strong><span>En iPhone esta opción funciona directamente desde el navegador Safari.</span></li>
+            <li><strong>Toca el botón Compartir (↑)</strong><span>Es el cuadro con flecha hacia arriba en la barra inferior.</span></li>
+            <li><strong>Desliza y toca «Agregar a inicio»</strong><span>Luego pulsa <b>Agregar</b> arriba a la derecha y listo.</span></li>
+          </ol>
+        </div>
+      )}
+
+      <div className="dialog-bottom-actions">
+        <span className="install-tiny-note">Funciona con tu ícono de amanecer y a pantalla completa.</span>
+        <button type="button" className="button button-primary" onClick={onClose}>Entendido</button>
+      </div>
+    </ModalFrame>
+  );
+}
+
+export function PermissionsDialog({
+  isNative,
+  isAndroid,
+  notifPerm,
+  exactPerm,
+  pedometerOn,
+  onRequestNotif,
+  onOpenExactSettings,
+  onEnableSteps,
+  onEnableAll,
+  onDismiss,
+}: {
+  isNative: boolean;
+  isAndroid: boolean;
+  notifPerm: DevicePermState;
+  exactPerm: DevicePermState;
+  pedometerOn: boolean;
+  onRequestNotif: () => void;
+  onOpenExactSettings: () => void;
+  onEnableSteps: () => void;
+  onEnableAll: () => void;
+  onDismiss: () => void;
+}) {
+  return (
+    <ModalFrame title="Activa los permisos de tu celular" eyebrow="PARA QUE TODO FUNCIONE" onClose={onDismiss} className="perm-dialog">
+      <p className="dialog-intro">
+        Autoriza estos permisos una sola vez para que tus <b>alarmas y notificaciones</b> lleguen a tiempo y el <b>contador de pasos</b> use el sensor real de tu teléfono.
+      </p>
+
+      <div className="perm-list">
+        <div className="perm-row">
+          <span className={`perm-icon ${notifPerm === "granted" ? "ok" : ""}`}><Bell size={18} /></span>
+          <div className="perm-copy">
+            <strong>Notificaciones y alarmas</strong>
+            <span>Para avisos de agua, pausas activas, ruptura e inicio de ayuno.</span>
+          </div>
+          {notifPerm === "granted" ? (
+            <span className="perm-done"><Check size={13} /> Activo</span>
+          ) : (
+            <button type="button" className="button button-outline" onClick={onRequestNotif}>
+              {notifPerm === "denied" ? "Bloqueado" : "Permitir"}
+            </button>
+          )}
+        </div>
+
+        {isNative && isAndroid && (
+          <div className="perm-row">
+            <span className={`perm-icon ${exactPerm === "granted" ? "ok" : ""}`}><Settings2 size={18} /></span>
+            <div className="perm-copy">
+              <strong>Alarmas exactas (Android)</strong>
+              <span>Permite que las alarmas suenen a la hora exacta con la pantalla bloqueada.</span>
+            </div>
+            {exactPerm === "granted" ? (
+              <span className="perm-done"><Check size={13} /> Activo</span>
+            ) : (
+              <button type="button" className="button button-outline" onClick={onOpenExactSettings}>Abrir ajuste</button>
+            )}
+          </div>
+        )}
+
+        <div className="perm-row">
+          <span className={`perm-icon ${pedometerOn ? "ok" : ""}`}><Activity size={18} /></span>
+          <div className="perm-copy">
+            <strong>Movimiento y pasos</strong>
+            <span>Usa el podómetro del celular e ignora giros o sacudidas falsas.</span>
+          </div>
+          {pedometerOn ? (
+            <span className="perm-done"><Check size={13} /> Activo</span>
+          ) : (
+            <button type="button" className="button button-outline" onClick={onEnableSteps}>Activar</button>
+          )}
+        </div>
+      </div>
+
+      <div className="perm-footer">
+        <button type="button" className="button button-primary button-full" onClick={onEnableAll}>
+          Permitir todo y continuar
+        </button>
+        <button type="button" className="text-button" onClick={onDismiss}>Ahora no, hacerlo después</button>
+      </div>
+    </ModalFrame>
+  );
+}
+
+const fmtDateLong = (value: string) => {
+  const [y, m, d] = value.split("-").map(Number);
+  if (!y || !m || !d) return value;
+  return new Intl.DateTimeFormat("es-CO", { day: "numeric", month: "short", year: "numeric" }).format(new Date(y, m - 1, d));
+};
+
+function daysBetween(startDate: string, endDate: string): number {
+  const [y1, m1, d1] = startDate.split("-").map(Number);
+  const [y2, m2, d2] = endDate.split("-").map(Number);
+  if (!y1 || !y2) return 0;
+  const t1 = new Date(y1, m1 - 1, d1).getTime();
+  const t2 = new Date(y2, m2 - 1, d2).getTime();
+  return Math.max(0, Math.round(Math.abs(t2 - t1) / 86400000));
+}
+
+export function ProgressSummaryDialog({
+  state,
+  initialBeforeIdx,
+  initialAfterIdx,
+  onAddPhoto,
+  onClose,
+}: {
+  state: AppState;
+  initialBeforeIdx: number;
+  initialAfterIdx: number;
+  onAddPhoto: () => void;
+  onClose: () => void;
+}) {
+  const photos = state.photos;
+  const [mode, setMode] = useState<"slider" | "side">("slider");
+  const [slider, setSlider] = useState(50);
+  const [beforeIdx, setBeforeIdx] = useState(Math.max(0, Math.min(photos.length - 1, initialBeforeIdx)));
+  const [afterIdx, setAfterIdx] = useState(Math.max(0, Math.min(photos.length - 1, initialAfterIdx)));
+
+  const weights = [...state.weights].sort((a, b) => a.d.localeCompare(b.d) || (a.ts ?? 0) - (b.ts ?? 0));
+  const firstW = weights[0]?.w ?? state.prof.w;
+  const lastW = weights[weights.length - 1]?.w ?? state.prof.w;
+  const totalDiff = lastW - firstW;
+  const goalW = state.prof.gw;
+  const wantsLose = firstW >= goalW;
+  const totalToGo = Math.abs(firstW - goalW);
+  const achieved = wantsLose ? firstW - lastW : lastW - firstW;
+  const goalPct = totalToGo > 0.05 ? Math.max(0, Math.min(100, Math.round((achieved / totalToGo) * 100))) : 100;
+  const remainingKg = Math.abs(lastW - goalW);
+
+  const waterImpact = computeHydrationProgressImpact(state);
+  const sleepImpact = computeSleepProgressImpact(state);
+  const streakInfo = computeStreakAndHeatmap(state);
+  const totalFasts = state.fast.hist.length;
+
+  const measures = [...(state.measures ?? [])].sort((a, b) => a.d.localeCompare(b.d) || (a.ts ?? 0) - (b.ts ?? 0));
+  const waistEntries = measures.filter((m) => typeof m.waist === "number" && m.waist > 0);
+  const waistDelta = waistEntries.length >= 2
+    ? (waistEntries[waistEntries.length - 1].waist! - waistEntries[0].waist!)
+    : null;
+
+  const beforePhoto = photos[beforeIdx];
+  const afterPhoto = photos[afterIdx];
+  const photoWeightDiff = beforePhoto && afterPhoto ? afterPhoto.w - beforePhoto.w : 0;
+  const photoDays = beforePhoto && afterPhoto ? daysBetween(beforePhoto.d, afterPhoto.d) : 0;
+
+  const headline =
+    weights.length < 2
+      ? `Punto de partida: ${lastW.toFixed(1)} kg`
+      : totalDiff < -0.05
+        ? `Has bajado ${Math.abs(totalDiff).toFixed(1)} kg`
+        : totalDiff > 0.05
+          ? `Variación de +${totalDiff.toFixed(1)} kg`
+          : `Peso estable en ${lastW.toFixed(1)} kg`;
+
+  return (
+    <ModalFrame title="Resumen de tu progreso" eyebrow="TU EVOLUCIÓN REAL" onClose={onClose} className="progress-summary-dialog">
+      <div className="ps-hero">
+        <div className="ps-hero-main">
+          <span className="ps-hero-badge"><Award size={14} /> {state.prof.n ? `Camino de ${state.prof.n}` : "Mi Ritual"}</span>
+          <h3>{headline}</h3>
+          <p>
+            {weights.length >= 2
+              ? `Empezaste en ${firstW.toFixed(1)} kg (${fmtDateLong(weights[0].d)}) y hoy estás en ${lastW.toFixed(1)} kg. ${remainingKg <= 0.2 ? "¡Llegaste a tu meta personal!" : `Te faltan ${remainingKg.toFixed(1)} kg para tu meta de ${goalW.toFixed(1)} kg.`}`
+              : `Meta personal: ${goalW.toFixed(1)} kg. Registra un nuevo peso cuando quieras para ver tu evolución completa.`}
+          </p>
+        </div>
+        <div className="ps-hero-pct">
+          <strong>{goalPct}%</strong>
+          <span>de tu meta</span>
+        </div>
+      </div>
+
+      <div className="ps-stats-grid">
+        <div className="ps-stat">
+          <span>{totalDiff <= 0 ? <TrendingDown size={15} /> : <TrendingUp size={15} />} Peso</span>
+          <strong>{totalDiff > 0 ? "+" : ""}{totalDiff.toFixed(1)} kg</strong>
+        </div>
+        <div className="ps-stat">
+          <span><Flame size={15} /> Racha / Ayunos</span>
+          <strong>{streakInfo.streak}d · {totalFasts} ay.</strong>
+        </div>
+        <div className="ps-stat">
+          <span><Droplets size={15} /> Agua (7d)</span>
+          <strong>{waterImpact.trackedDays ? `${waterImpact.avgLiters.toFixed(1)} L` : "Sin datos"}</strong>
+        </div>
+        <div className="ps-stat">
+          <span><Moon size={15} /> Sueño (7d)</span>
+          <strong>{sleepImpact.loggedDays ? `${sleepImpact.avgHours.toFixed(1)} h` : "Sin datos"}</strong>
+        </div>
+      </div>
+
+      <div className="ps-impact-pills">
+        <span className={`ps-impact-pill tone-${waterImpact.level === "none" ? "mid" : waterImpact.level}`}>
+          <Droplets size={13} /> <b>Agua:</b> {waterImpact.headline}
+        </span>
+        <span className={`ps-impact-pill tone-${sleepImpact.level === "none" ? "mid" : sleepImpact.level}`}>
+          <Moon size={13} /> <b>Sueño:</b> {sleepImpact.headline}
+        </span>
+        {waistDelta !== null && (
+          <span className={`ps-impact-pill tone-${waistDelta <= 0 ? "great" : "mid"}`}>
+            <Ruler size={13} /> <b>Cintura:</b> {waistDelta > 0 ? "+" : ""}{waistDelta.toFixed(1)} cm
+          </span>
+        )}
+      </div>
+
+      {photos.length >= 2 && beforePhoto && afterPhoto ? (
+        <div className="ps-compare-section">
+          <div className="ps-compare-head">
+            <div>
+              <span className="eyebrow">COMPARACIÓN VISUAL PRIVADA</span>
+              <h4>
+                Antes vs. Ahora
+                {Math.abs(photoWeightDiff) >= 0.05 && (
+                  <small className={photoWeightDiff <= 0 ? "is-down" : "is-up"}>
+                    {photoWeightDiff > 0 ? "+" : ""}{photoWeightDiff.toFixed(1)} kg
+                  </small>
+                )}
+                {photoDays > 0 && <small className="is-days">{photoDays} días</small>}
+              </h4>
+            </div>
+            <div className="ps-mode-toggle" role="group" aria-label="Modo de comparación">
+              <button type="button" className={mode === "slider" ? "active" : ""} onClick={() => setMode("slider")}>
+                <SlidersHorizontal size={13} /> Deslizar
+              </button>
+              <button type="button" className={mode === "side" ? "active" : ""} onClick={() => setMode("side")}>
+                <Columns2 size={13} /> Lado a lado
+              </button>
+            </div>
+          </div>
+
+          {photos.length > 2 && (
+            <div className="ps-photo-pickers">
+              <label>
+                <span>Foto ANTES</span>
+                <select value={beforeIdx} onChange={(e) => setBeforeIdx(Number(e.target.value))}>
+                  {photos.map((p, idx) => (
+                    <option key={p.id ?? `${p.d}-${idx}`} value={idx}>
+                      #{idx + 1} · {fmtDateLong(p.d)} ({p.w.toFixed(1)} kg){p.note ? ` · ${p.note}` : ""}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                <span>Foto AHORA</span>
+                <select value={afterIdx} onChange={(e) => setAfterIdx(Number(e.target.value))}>
+                  {photos.map((p, idx) => (
+                    <option key={p.id ?? `${p.d}-${idx}`} value={idx}>
+                      #{idx + 1} · {fmtDateLong(p.d)} ({p.w.toFixed(1)} kg){p.note ? ` · ${p.note}` : ""}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+          )}
+
+          {mode === "slider" ? (
+            <div className="ps-slider-wrap">
+              <div className="comparison-stage ps-stage">
+                <img className="comparison-base" src={beforePhoto.img} alt={`Antes ${fmtDateLong(beforePhoto.d)}`} />
+                <img className="comparison-overlay" style={{ clipPath: `inset(0 0 0 ${slider}%)` }} src={afterPhoto.img} alt={`Ahora ${fmtDateLong(afterPhoto.d)}`} />
+                <span className="compare-split" style={{ left: `${slider}%` }} />
+                <span className="compare-label compare-before">
+                  ANTES · {beforePhoto.w.toFixed(1)} kg<br /><small>{fmtDateLong(beforePhoto.d)}</small>
+                </span>
+                <span className="compare-label compare-after">
+                  AHORA · {afterPhoto.w.toFixed(1)} kg<br /><small>{fmtDateLong(afterPhoto.d)}</small>
+                </span>
+              </div>
+              <input
+                type="range"
+                min={4}
+                max={96}
+                value={slider}
+                onChange={(e) => setSlider(Number(e.target.value))}
+                className="ps-range"
+                aria-label="Deslizar para comparar Antes y Ahora"
+              />
+            </div>
+          ) : (
+            <div className="ps-side-grid">
+              <figure>
+                <span className="ps-side-tag">ANTES</span>
+                <img src={beforePhoto.img} alt={`Antes ${fmtDateLong(beforePhoto.d)}`} />
+                <figcaption>
+                  <strong>{beforePhoto.w.toFixed(1)} kg</strong>
+                  <small>{fmtDateLong(beforePhoto.d)}{beforePhoto.note ? ` · ${beforePhoto.note}` : ""}</small>
+                </figcaption>
+              </figure>
+              <figure>
+                <span className="ps-side-tag ps-side-after">AHORA</span>
+                <img src={afterPhoto.img} alt={`Ahora ${fmtDateLong(afterPhoto.d)}`} />
+                <figcaption>
+                  <strong>{afterPhoto.w.toFixed(1)} kg</strong>
+                  <small>{fmtDateLong(afterPhoto.d)}{afterPhoto.note ? ` · ${afterPhoto.note}` : ""}</small>
+                </figcaption>
+              </figure>
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="ps-photo-empty">
+          <Camera size={24} />
+          <strong>{photos.length === 1 ? "Te falta solo 1 foto más para comparar Antes vs. Ahora" : "Sube 2 fotos privadas para ver tu comparación"}</strong>
+          <span>Todas las fotos se guardan únicamente en tu dispositivo.</span>
+          <button type="button" className="button button-outline" onClick={() => { onClose(); onAddPhoto(); }}>
+            <Camera size={15} /> Subir foto ahora
+          </button>
+        </div>
+      )}
+
+      <div className="ps-quote">
+        <Sparkles size={15} />
+        <span>Cada cambio visible empieza con los pequeños hábitos que nadie ve. Sigue a tu ritmo.</span>
+      </div>
+    </ModalFrame>
+  );
+}
+
+export function FoodLogDialog({
+  onAddMeal,
+  onClose,
+}: {
+  onAddMeal: (meal: Omit<MealLog, "id" | "time">) => void;
+  onClose: () => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [cat, setCat] = useState<"all" | MealCategory>("all");
+  const [mode, setMode] = useState<"search" | "custom">("search");
+  const [name, setName] = useState("");
+  const [kcal, setKcal] = useState("");
+  const [prot, setProt] = useState("");
+  const [carbs, setCarbs] = useState("");
+  const [fat, setFat] = useState("");
+  const [customCat, setCustomCat] = useState<MealCategory>("almuerzo");
+
+  const normQuery = query.trim().toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+  const filtered = QUICK_FOODS_CO.filter((item) => {
+    if (cat !== "all" && item.cat !== cat) return false;
+    if (!normQuery) return true;
+    const text = `${item.n} ${item.portion}`.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+    return text.includes(normQuery);
+  });
+
+  function submitCustom(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const k = Math.max(0, Math.round(Number(kcal) || 0));
+    if (!name.trim() || k <= 0) return;
+    const p = prot !== "" ? Math.max(0, Math.round(Number(prot) || 0)) : undefined;
+    const c = carbs !== "" ? Math.max(0, Math.round(Number(carbs) || 0)) : undefined;
+    const g = fat !== "" ? Math.max(0, Math.round(Number(fat) || 0)) : undefined;
+    onAddMeal({ n: name.trim(), k, p, c, g, cat: customCat });
+    setName("");
+    setKcal("");
+    setProt("");
+    setCarbs("");
+    setFat("");
+    onClose();
   }
 
   return (
-    <ModalFrame title="Descargar e instalar Mi Ritual" eyebrow="LLEVA TU APP CONTIGO" onClose={onClose} className="install-dialog">
-      <div className="install-option-card install-option-primary">
-        <div className="install-option-head">
-          <span className="install-badge">OPCIÓN A · MÁS RÁPIDA (1 MINUTO)</span>
-          <h3>Instalar directo en tu celular o computador</h3>
-          <p>Queda en tu pantalla de inicio con su ícono de amanecer, a pantalla completa y sin pasar por tiendas.</p>
-        </div>
-
-        {isStandalone ? (
-          <div className="install-status-ready">
-            <CheckCircle2 size={17} />
-            <span>¡Ya tienes Mi Ritual abierta como aplicación instalada en este dispositivo!</span>
-          </div>
-        ) : canPromptInstall ? (
-          <button type="button" className="button button-primary button-full install-cta-btn" onClick={onTriggerInstall}>
-            <Download size={16} /> Instalar Mi Ritual ahora
-          </button>
-        ) : null}
-
-        <div className="install-steps-grid">
-          <div className={`install-device-box ${!isIOS ? "highlight" : ""}`}>
-            <strong><Smartphone size={14} /> En Android (Chrome)</strong>
-            <ol>
-              <li>Abre este enlace en <b>Google Chrome</b>.</li>
-              <li>Toca los tres puntos <b>⋮</b> arriba a la derecha.</li>
-              <li>Elige <b>Instalar aplicación</b> o <b>Agregar a pantalla principal</b>.</li>
-            </ol>
-          </div>
-          <div className={`install-device-box ${isIOS ? "highlight" : ""}`}>
-            <strong><Smartphone size={14} /> En iPhone (Safari)</strong>
-            <ol>
-              <li>Abre este enlace en <b>Safari</b>.</li>
-              <li>Toca el botón <b>Compartir</b> (cuadro con flecha arriba).</li>
-              <li>Desliza y toca <b>Agregar a inicio</b>.</li>
-            </ol>
-          </div>
-        </div>
+    <ModalFrame title="Registrar alimento o bebida" eyebrow="DIARIO CON MACROS" onClose={onClose} className="foodlog-dialog">
+      <div className="dialog-tabs" role="tablist">
+        <button type="button" role="tab" aria-selected={mode === "search"} className={`dialog-tab ${mode === "search" ? "active" : ""}`} onClick={() => setMode("search")}>
+          <Search size={14} /> Alimentos rápidos
+        </button>
+        <button type="button" role="tab" aria-selected={mode === "custom"} className={`dialog-tab ${mode === "custom" ? "active" : ""}`} onClick={() => setMode("custom")}>
+          <Plus size={14} /> Ingreso manual
+        </button>
       </div>
 
-      <div className="install-option-card">
-        <div className="install-option-head">
-          <span className="install-badge install-badge-warm">OPCIÓN B · ARCHIVO .APK NATIVO ANDROID</span>
-          <h3>Compilar el instalador .APK (pasos 24/7 + alarmas bloqueadas)</h3>
-          <p>El proyecto ya tiene la carpeta <b>android/</b> configurada con Ionic Capacitor y un flujo automático para generar el archivo <b>app-debug.apk</b>.</p>
-        </div>
-
-        <div className="install-apk-methods">
-          <div className="install-apk-method">
-            <strong>1. Sin instalar programas en tu PC (con GitHub gratis)</strong>
-            <p>Sube la carpeta del proyecto a un repositorio en GitHub → entra a la pestaña <b>Actions</b> → flujo <b>Build Android APK</b> → descarga el archivo <b>Mi-Ritual-Android-APK</b> y ábrelo en tu celular Android.</p>
-          </div>
-          <div className="install-apk-method">
-            <div className="install-code-head">
-              <strong>2. En tu computador (con Node.js + Android Studio / JDK 21)</strong>
-              <button type="button" className="text-button" onClick={() => onCopyText(APK_COMMANDS, "Comandos copiados al portapapeles.")}>
-                <Copy size={13} /> Copiar comandos
+      {mode === "search" ? (
+        <>
+          <div className="fl-search-box">
+            <Search size={15} />
+            <input
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Buscar: arepa, huevos, pollo, café, empanada, jugo…"
+              autoFocus
+            />
+            {query && (
+              <button type="button" onClick={() => setQuery("")} aria-label="Limpiar búsqueda">
+                <X size={14} />
               </button>
-            </div>
-            <pre className="install-code">{APK_COMMANDS}</pre>
-            <small>El instalador queda listo en: <code>android/app/build/outputs/apk/debug/app-debug.apk</code></small>
+            )}
           </div>
-        </div>
-      </div>
-
-      <div className="install-backup-row">
-        <div>
-          <strong>Respaldo de tu despensa y progreso</strong>
-          <span>Descarga una copia (.json) para pasar tus datos de la web al celular o al .APK.</span>
-        </div>
-        <div className="install-backup-actions">
-          <button type="button" className="button button-outline" onClick={onDownloadBackup}>
-            <Download size={14} /> Guardar copia
-          </button>
-          <button type="button" className="button button-outline" onClick={() => backupInputRef.current?.click()}>
-            <Upload size={14} /> Cargar copia
-          </button>
-          <input ref={backupInputRef} type="file" accept="application/json,.json" className="visually-hidden" onChange={handleBackupChange} />
-        </div>
-      </div>
+          <div className="fl-cat-row">
+            <button type="button" className={cat === "all" ? "active" : ""} onClick={() => setCat("all")}>Todo</button>
+            {MEAL_CATEGORIES.map((item) => (
+              <button key={item.id} type="button" className={cat === item.id ? "active" : ""} onClick={() => setCat(item.id)}>
+                {item.label}
+              </button>
+            ))}
+          </div>
+          <div className="fl-results">
+            {filtered.map((item) => (
+              <div className="fl-row" key={item.id}>
+                <div>
+                  <strong>{item.n}</strong>
+                  <small>{item.portion} · <b>{item.k} kcal</b> · P {item.p}g · C {item.c}g · G {item.g}g</small>
+                </div>
+                <button
+                  type="button"
+                  className="fl-add-btn"
+                  onClick={() => onAddMeal({ n: `${item.n} (${item.portion})`, k: item.k, p: item.p, c: item.c, g: item.g, cat: item.cat })}
+                  aria-label={`Sumar ${item.n}`}
+                >
+                  <Plus size={16} />
+                </button>
+              </div>
+            ))}
+            {filtered.length === 0 && (
+              <div className="fl-empty">
+                <p>No encontramos «{query}». Puedes agregarlo con sus calorías en <b>Ingreso manual</b>.</p>
+                <button
+                  type="button"
+                  className="button button-outline"
+                  onClick={() => {
+                    setName(query.trim());
+                    setMode("custom");
+                  }}
+                >
+                  Agregar «{query.trim()}» manual
+                </button>
+              </div>
+            )}
+          </div>
+        </>
+      ) : (
+        <form onSubmit={submitCustom} className="fl-custom-form">
+          <div className="dialog-form-grid">
+            <div className="field-group field-wide">
+              <label htmlFor="fl-name">¿Qué comiste o tomaste?</label>
+              <input id="fl-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="Ej. Sándwich de pollo y aguacate" maxLength={64} required />
+            </div>
+            <div className="field-group">
+              <label htmlFor="fl-kcal">Calorías (kcal) *</label>
+              <input id="fl-kcal" type="number" min="1" max="3500" value={kcal} onChange={(e) => setKcal(e.target.value)} placeholder="Ej. 350" required />
+            </div>
+            <div className="field-group">
+              <label htmlFor="fl-cat">Momento</label>
+              <select id="fl-cat" value={customCat} onChange={(e) => setCustomCat(e.target.value as MealCategory)}>
+                {MEAL_CATEGORIES.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
+              </select>
+            </div>
+            <div className="field-group">
+              <label htmlFor="fl-p">Proteína (g · opcional)</label>
+              <input id="fl-p" type="number" min="0" max="250" value={prot} onChange={(e) => setProt(e.target.value)} placeholder="Auto si lo dejas vacío" />
+            </div>
+            <div className="field-group">
+              <label htmlFor="fl-c">Carbohidratos (g · opcional)</label>
+              <input id="fl-c" type="number" min="0" max="400" value={carbs} onChange={(e) => setCarbs(e.target.value)} placeholder="Auto si lo dejas vacío" />
+            </div>
+            <div className="field-group field-wide">
+              <label htmlFor="fl-g">Grasas (g · opcional)</label>
+              <input id="fl-g" type="number" min="0" max="200" value={fat} onChange={(e) => setFat(e.target.value)} placeholder="Auto si lo dejas vacío" />
+            </div>
+          </div>
+          <button type="submit" className="button button-primary button-full dialog-submit">Guardar en mi diario de hoy</button>
+        </form>
+      )}
     </ModalFrame>
   );
 }

@@ -4,11 +4,11 @@ import {
   Activity,
   AlarmClock,
   Check,
-  Download,
   Heart,
   Leaf,
   LockKeyhole,
   Moon,
+  Smartphone,
   Sparkles,
   Sun,
   UserRound,
@@ -17,8 +17,11 @@ import {
 } from "lucide-react";
 import {
   AlertsDialog,
+  FoodLogDialog,
   InstallDialog,
+  PermissionsDialog,
   ProfileDialog,
+  ProgressSummaryDialog,
   RecipeDialog,
   type AlertFormValues,
   type ProfileFormValues,
@@ -37,6 +40,7 @@ import {
   PLATE_PARTS,
   STORAGE_KEY,
   WORKOUTS,
+  computeDayScore,
   defaultDay,
   estimateTargets,
   getCurrentDay,
@@ -49,30 +53,52 @@ import {
   normalizeDay,
   saveAccounts,
   type AppState,
+  type BodyMeasure,
   type DayRecord,
   type ExerciseModelMode,
+  type MarketTier,
+  type MealLog,
+  type SleepQuality,
   type TabId,
 } from "./lib/ritual";
+import {
+  SKIN_AM_STEPS,
+  SKIN_PM_STEPS,
+  computeStreakAndHeatmap,
+  estimateRecipeMacros,
+  inferMealCategory,
+} from "./lib/insights";
 import { analyzeFoodImage, type VisionKind, type VisionResult } from "./lib/foodAi";
-import { BASIC_IDS, CATALOG, PANTRY_RECIPES, SUGGESTED_MARKET_PLANS, formatCop, getPantry, matchCatalogItem } from "./lib/pantry";
+import {
+  BASIC_IDS,
+  CATALOG,
+  PANTRY_RECIPES,
+  SUGGESTED_MARKET_PLANS,
+  formatCop,
+  getItemPriceCop,
+  getPantry,
+  matchCatalogItem,
+  type SuggestedPlanId,
+} from "./lib/pantry";
+import { StepDetector, type GaitState } from "./lib/stepDetector";
 import { STEP_SETTING_KEY, disableNativeSteps, enableNativeSteps, readNativeSteps, stepPlatform } from "./lib/steps";
 import {
   addNativeListeners,
   cancelNativeReminders,
+  checkNotificationStatus,
   chooseNativePhoto,
   isNativeApp,
   openExactAlarmSettings,
   requestAndScheduleReminders,
+  requestNotificationPermission,
   scheduleNativeSnooze,
   shareCalendarFile,
   sharePlainText,
+  showSystemWebNotification,
+  type DevicePermState,
 } from "./lib/native";
 
-type Modal = "profile" | "alerts" | "install" | null;
-type BeforeInstallPromptEvent = Event & {
-  prompt: () => Promise<void>;
-  userChoice: Promise<{ outcome: "accepted" | "dismissed" }>;
-};
+type Modal = "profile" | "alerts" | "install" | "permissions" | "progress-summary" | "foodlog" | null;
 type AlertMessage = { title: string; body: string; tab: TabId };
 type PlateEstimate = { k: number; p: number; missing: string; adjust: string; snack: string };
 type WorkoutSession = { id: string; initialStep: number; startedAt: number };
@@ -198,13 +224,18 @@ export default function App() {
   const [plateResult, setPlateResult] = useState<PlateEstimate | null>(null);
   const [visionResults, setVisionResults] = useState<{ plate: VisionResult | null; label: VisionResult | null }>({ plate: null, label: null });
   const [aiBusy, setAiBusy] = useState(false);
+  const [aiProgress, setAiProgress] = useState("");
   const [aiError, setAiError] = useState("");
   const [pedometerOn, setPedometerOn] = useState(() => isNativeApp() && localStorage.getItem(STEP_SETTING_KEY) === "1");
+  const [gaitState, setGaitState] = useState<GaitState>("idle");
+  const [gaitStreak, setGaitStreak] = useState(0);
   const [stepStatus, setStepStatus] = useState("");
+  const [notifPerm, setNotifPerm] = useState<DevicePermState>("prompt");
+  const [exactPerm, setExactPerm] = useState<DevicePermState>("unsupported");
+  const [summaryIndices, setSummaryIndices] = useState<{ before: number; after: number }>({ before: 0, after: 0 });
   const welcomeQuote = OPENING_QUOTE;
   const [recipeKey, setRecipeKey] = useState<string | null>(null);
   const [selectedRecipes, setSelectedRecipes] = useState<string[]>([]);
-  const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [isStandalone, setIsStandalone] = useState(() =>
     isNativeApp() || (typeof window !== "undefined" && window.matchMedia("(display-mode: standalone)").matches),
   );
@@ -212,11 +243,12 @@ export default function App() {
   const [now, setNow] = useState(Date.now());
   const fileInputRef = useRef<HTMLInputElement>(null);
   const photoTargetRef = useRef<PhotoTarget>("progress");
+  const photoNoteRef = useRef<string>("");
   const stateRef = useRef(state);
   const toastTimerRef = useRef<number | undefined>(undefined);
   const syncSignatureRef = useRef("");
   const motionHandlerRef = useRef<((event: DeviceMotionEvent) => void) | null>(null);
-  const lastStepRef = useRef(0);
+  const stepDetectorRef = useRef<StepDetector | null>(null);
   const pendingStepsRef = useRef(0);
   const visionRequestRef = useRef(0);
   const initialMinute = new Date();
@@ -225,10 +257,8 @@ export default function App() {
   stateRef.current = state;
 
   const day = getCurrentDay(state);
-  const habitScore = (day.h.length / 6) * 40;
-  const waterScore = (Math.min(1, day.w / Math.max(1, state.prof.wGoal))) * 30;
-  const moveScore = (Math.min(1, day.s / Math.max(1, state.prof.sGoal))) * 30;
-  const dayScore = Math.min(100, Math.round(habitScore + waterScore + moveScore));
+  const dayScore = computeDayScore(state, day).total;
+  const activeStreak = computeStreakAndHeatmap(state).streak;
   const dateLabel = new Intl.DateTimeFormat("es-CO", { weekday: "long", day: "numeric", month: "long" }).format(new Date());
   const inMeetingMute = state.al.mute > now;
   const muteMinutesLeft = inMeetingMute ? Math.max(1, Math.ceil((state.al.mute - now) / 60000)) : 0;
@@ -346,18 +376,109 @@ export default function App() {
     });
   }
 
+  function currentClockLabel() {
+    const d = new Date();
+    return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  }
+
+  function addMealLog(meal: Omit<MealLog, "id" | "time">) {
+    const entry: MealLog = {
+      ...meal,
+      id: `m-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      time: currentClockLabel(),
+    };
+    updateDay((current) => ({ ...current, meals: [...current.meals, entry] }));
+    notify(`"${meal.n}" sumado (+${meal.k} kcal).`);
+  }
+
+  function deleteMealLog(index: number) {
+    updateDay((current) => ({
+      ...current,
+      meals: current.meals.filter((_, i) => i !== index),
+    }));
+    notify("Registro eliminado de tu diario.");
+  }
+
+  function setDayMood(mood: 1 | 2 | 3 | 4 | 5) {
+    updateDay((current) => ({ ...current, mood }));
+    notify("Energía de hoy registrada.");
+  }
+
+  function setSleepQuality(slpQuality: SleepQuality) {
+    updateDay((current) => ({ ...current, slpQuality, slpLogged: true }));
+  }
+
+  function setSleepSchedule(bedTime: string, wakeTime: string, slp: number) {
+    updateDay((current) => ({ ...current, bedTime, wakeTime, slp, slpLogged: true }));
+  }
+
+  function toggleSkinStep(period: "am" | "pm", stepId: string) {
+    updateDay((current) => {
+      const defaults =
+        period === "am"
+          ? (current.h.includes(1) ? SKIN_AM_STEPS.map((s) => s.id) : [])
+          : (current.h.includes(5) ? SKIN_PM_STEPS.map((s) => s.id) : []);
+      const list = period === "am" ? (current.skinAm ?? defaults) : (current.skinPm ?? defaults);
+      const next = list.includes(stepId) ? list.filter((id) => id !== stepId) : [...list, stepId];
+      const habitIdx = period === "am" ? 1 : 5;
+      const doneCore =
+        period === "am"
+          ? next.includes("am-clean") && next.includes("am-spf")
+          : next.includes("pm-clean") && next.includes("pm-cream");
+      const habits = doneCore
+        ? Array.from(new Set([...current.h, habitIdx]))
+        : current.h.filter((i) => i !== habitIdx);
+      return period === "am"
+        ? { ...current, skinAm: next, h: habits }
+        : { ...current, skinPm: next, h: habits };
+    });
+  }
+
+  function saveMeasure(entry: Omit<BodyMeasure, "id" | "ts">) {
+    setState((current) => ({
+      ...current,
+      measures: [
+        ...(current.measures ?? []),
+        { ...entry, id: `bm-${Date.now()}`, ts: Date.now() },
+      ].slice(-40),
+    }));
+    notify("Medidas corporales guardadas en tu progreso.");
+  }
+
+  function deleteMeasure(id: string) {
+    setState((current) => ({
+      ...current,
+      measures: (current.measures ?? []).filter((item) => item.id !== id),
+    }));
+    notify("Registro de medidas eliminado.");
+  }
+
   function addPlateToDay() {
     if (!plateResult) return;
-    updateDay((current) => ({ ...current, meals: [...current.meals, { n: "Plato evaluado", k: plateResult.k }] }));
+    const remKcal = Math.max(0, plateResult.k - plateResult.p * 4);
+    addMealLog({
+      n: "Plato evaluado",
+      k: plateResult.k,
+      p: plateResult.p,
+      c: Math.round((remKcal * 0.56) / 4),
+      g: Math.round((remKcal * 0.44) / 9),
+      cat: "almuerzo",
+    });
     setPlateResult(null);
-    notify("Estimación añadida al resumen del día.");
   }
 
   function addRecipeToDay(key: string) {
     const recipe = PANTRY_RECIPES.find((item) => item.key === key);
     if (!recipe) return;
-    updateDay((current) => ({ ...current, meals: [...current.meals, { n: recipe.t, k: recipe.k }] }));
-    notify(`"${recipe.t}" sumada a tu registro de hoy.`);
+    const macros = estimateRecipeMacros(recipe.k, recipe.p);
+    addMealLog({
+      n: recipe.t,
+      k: recipe.k,
+      p: macros.p,
+      c: macros.c,
+      g: macros.g,
+      cat: inferMealCategory(recipe.c),
+    });
   }
 
   async function analyzePhoto(kind: VisionKind) {
@@ -365,22 +486,42 @@ export default function App() {
     if (!image) return;
     const requestId = ++visionRequestRef.current;
     setAiBusy(true);
+    setAiProgress(kind === "label" ? "Preparando lectura de etiqueta…" : "Analizando imagen…");
     setAiError("");
     try {
-      const result = await analyzeFoodImage(kind, image, state.prof.allergies ?? "", ingredientsPhoto);
-      if (requestId === visionRequestRef.current) setVisionResults((current) => ({ ...current, [kind]: result }));
+      const result = await analyzeFoodImage(kind, image, state.prof.allergies ?? "", {
+        extraImage: ingredientsPhoto,
+        selectedPlate,
+        onProgress: (label) => {
+          if (requestId === visionRequestRef.current) setAiProgress(label);
+        },
+      });
+      if (requestId === visionRequestRef.current) {
+        setVisionResults((current) => ({ ...current, [kind]: result }));
+      }
     } catch (error) {
-      if (requestId === visionRequestRef.current) setAiError(error instanceof Error ? error.message : "No fue posible leer la foto.");
+      if (requestId === visionRequestRef.current) {
+        setAiError(error instanceof Error ? error.message : "No fue posible leer la foto.");
+      }
     } finally {
-      if (requestId === visionRequestRef.current) setAiBusy(false);
+      if (requestId === visionRequestRef.current) {
+        setAiBusy(false);
+        setAiProgress("");
+      }
     }
   }
 
   function registerVision(result: VisionResult) {
     if (result.calories === null) return;
-    updateDay((current) => ({ ...current, meals: [...current.meals, { n: result.name, k: result.calories! }] }));
+    addMealLog({
+      n: result.name,
+      k: result.calories,
+      p: result.protein ?? undefined,
+      c: result.carbs ?? undefined,
+      g: result.fat ?? undefined,
+      cat: result.kind === "label" ? "snack" : "almuerzo",
+    });
     setVisionResults((current) => ({ ...current, [result.kind]: null }));
-    notify("Porción añadida al resumen de hoy.");
   }
 
   function addToPantry(name: string, aisle: string) {
@@ -434,7 +575,7 @@ export default function App() {
     notify("Agregado a tu lista de mercado con precio estimado en COP.");
   }
 
-  function applySuggestedPlan(planId: "esencial" | "completo") {
+  function applySuggestedPlan(planId: SuggestedPlanId) {
     const plan = SUGGESTED_MARKET_PLANS.find((entry) => entry.id === planId) ?? SUGGESTED_MARKET_PLANS[0];
     const missing = plan.ids.filter((id) => !state.foods.includes(id));
     if (!missing.length) {
@@ -442,7 +583,11 @@ export default function App() {
       return;
     }
     const prices = state.marketPrices ?? {};
-    const total = missing.reduce((sum, id) => sum + (prices[id] ?? CATALOG.find((item) => item.id === id)?.cop ?? 0), 0);
+    const tier: MarketTier = state.marketTier ?? "economico";
+    const total = missing.reduce((sum, id) => {
+      const cat = CATALOG.find((item) => item.id === id);
+      return sum + (cat ? getItemPriceCop(id, cat.cop, prices, tier) : 0);
+    }, 0);
     setState((current) => {
       const map = new Map((current.marketPlan ?? []).map((entry) => [entry.id, entry]));
       missing.forEach((id) => {
@@ -451,6 +596,11 @@ export default function App() {
       return { ...current, marketPlan: Array.from(map.values()) };
     });
     notify(`${plan.title} listo: ${missing.length} productos (~${formatCop(total, true)}).`);
+  }
+
+  function setMarketTier(tier: MarketTier) {
+    setState((current) => ({ ...current, marketTier: tier }));
+    notify(tier === "economico" ? "Precios ajustados a Plaza / D1 / Ara." : "Precios ajustados a Supermercado.");
   }
 
   function addCustomMarketItem(name: string, aisle: string, cop: number) {
@@ -537,58 +687,99 @@ export default function App() {
     }
   }
 
-  function downloadBackup() {
-    const payload = JSON.stringify({ version: 1, exportedAt: new Date().toISOString(), state }, null, 2);
-    const blob = new Blob([payload], { type: "application/json;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `Mi-Ritual-respaldo-${localDateKey()}.json`;
-    link.click();
-    window.setTimeout(() => URL.revokeObjectURL(url), 500);
-    notify("Copia de respaldo descargada (.json).");
+  async function refreshPermissions() {
+    const status = await checkNotificationStatus();
+    setNotifPerm(status.display);
+    setExactPerm(status.exact);
+    return status;
   }
 
-  function importBackup(file: File) {
-    const reader = new FileReader();
-    reader.onload = () => {
-      try {
-        const parsed = JSON.parse(String(reader.result)) as { state?: Partial<AppState> } & Partial<AppState>;
-        const rawState = parsed.state && typeof parsed.state === "object" ? parsed.state : parsed;
-        const restored = normalizeState(rawState);
-        setState(restored);
-        setModal(null);
-        notify("¡Tus datos y despensa fueron restaurados!");
-      } catch {
-        notify("El archivo seleccionado no es un respaldo válido.");
+  async function handleRequestNotifPermission() {
+    const perm = await requestNotificationPermission();
+    await refreshPermissions();
+    if (perm === "granted") {
+      if (isNativeApp()) {
+        const res = await requestAndScheduleReminders(stateRef.current);
+        if (res.status === "scheduled") {
+          setState((current) => ({ ...current, al: { ...current.al, nativeOn: true } }));
+          notify(`¡Permiso concedido! ${res.count} alarmas programadas.`);
+          return;
+        }
       }
-    };
-    reader.readAsText(file);
-  }
-
-  async function triggerPwaInstall() {
-    if (!installPrompt) return;
-    await installPrompt.prompt();
-    const choice = await installPrompt.userChoice;
-    if (choice.outcome === "accepted") {
-      setInstallPrompt(null);
-      notify("¡Instalando Mi Ritual en tu dispositivo!");
+      notify("¡Notificaciones activadas! Ya recibirás tus avisos.");
+    } else if (perm === "denied") {
+      notify("Permiso bloqueado. Actívalo en los ajustes de tu celular o navegador.");
+    } else if (perm === "unsupported") {
+      notify("Este navegador no soporta notificaciones del sistema; usa el calendario .ics.");
     }
   }
 
-  function saveWeight(weight: number) {
+  async function handleEnableAllPermissions() {
+    await handleRequestNotifPermission();
+    if (!pedometerOn) {
+      await togglePedometer();
+    }
+    setState((current) => ({ ...current, permissionsAsked: true }));
+    setModal(null);
+  }
+
+  function dismissPermissionsModal() {
+    setState((current) => ({ ...current, permissionsAsked: true }));
+    setModal(null);
+  }
+
+  function triggerTestAlarm() {
+    const title = "Prueba de alarma · Mi Ritual";
+    const body = "Tus avisos con sonido y posponer +10 min están funcionando.";
+    setActiveAlert({ title, body, tab: "hoy" });
+    playChime();
+    showSystemWebNotification(title, body);
+    setModal(null);
+  }
+
+  function saveWeight(weight: number, date = localDateKey()) {
     if (!Number.isFinite(weight) || weight < 30 || weight > 300) {
       notify("Revisa que el peso esté entre 30 y 300 kg.");
       return;
     }
+    const cleanWeight = Math.round(weight * 10) / 10;
+    const prevSorted = [...state.weights].sort((a, b) => a.d.localeCompare(b.d) || (a.ts ?? 0) - (b.ts ?? 0));
+    const prevLast = prevSorted[prevSorted.length - 1]?.w;
     setState((current) => {
-      const date = localDateKey();
-      const profile = { ...current.prof, w: weight };
+      const nextEntry = { id: `w-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, d: date, w: cleanWeight, ts: Date.now() };
+      const weights = [...current.weights, nextEntry].slice(-80);
+      const sorted = [...weights].sort((a, b) => a.d.localeCompare(b.d) || (a.ts ?? 0) - (b.ts ?? 0));
+      const newestWeight = sorted[sorted.length - 1]?.w ?? cleanWeight;
+      const profile = { ...current.prof, w: newestWeight };
       const targets = estimateTargets(profile);
-      const weights = [...current.weights.filter((item) => item.d !== date), { d: date, w: weight }].slice(-60);
       return { ...current, prof: { ...profile, ...targets }, weights };
     });
-    notify("Peso guardado en tu progreso.");
+    if (prevLast !== undefined && Math.abs(cleanWeight - prevLast) >= 0.05) {
+      const diff = cleanWeight - prevLast;
+      notify(diff < 0 ? `¡Bajaste ${Math.abs(diff).toFixed(1)} kg! Gráfica y metas actualizadas.` : `Registro guardado (+${diff.toFixed(1)} kg). Gráfica actualizada.`);
+    } else {
+      notify(`Peso ${cleanWeight.toFixed(1)} kg guardado en tu gráfica.`);
+    }
+  }
+
+  function deleteWeight(index: number) {
+    setState((current) => {
+      const weights = current.weights.filter((_, i) => i !== index);
+      const sorted = [...weights].sort((a, b) => a.d.localeCompare(b.d) || (a.ts ?? 0) - (b.ts ?? 0));
+      const latest = sorted[sorted.length - 1]?.w ?? current.prof.w;
+      const profile = { ...current.prof, w: latest };
+      const targets = estimateTargets(profile);
+      return { ...current, prof: { ...profile, ...targets }, weights };
+    });
+    notify("Registro de peso eliminado.");
+  }
+
+  function deletePhoto(index: number) {
+    setState((current) => ({
+      ...current,
+      photos: current.photos.filter((_, i) => i !== index),
+    }));
+    notify("Foto eliminada.");
   }
 
   function removePhotos() {
@@ -601,6 +792,7 @@ export default function App() {
     if (target === "plate") {
       visionRequestRef.current += 1;
       setAiBusy(false);
+      setAiProgress("");
       setPlatePhoto(image);
       setPlateResult(null);
       setVisionResults((current) => ({ ...current, plate: null }));
@@ -610,6 +802,7 @@ export default function App() {
     if (target === "label") {
       visionRequestRef.current += 1;
       setAiBusy(false);
+      setAiProgress("");
       setLabelPhoto(image);
       setVisionResults((current) => ({ ...current, label: null }));
       setAiError("");
@@ -618,20 +811,34 @@ export default function App() {
     if (target === "ingredients") {
       visionRequestRef.current += 1;
       setAiBusy(false);
+      setAiProgress("");
       setIngredientsPhoto(image);
       setVisionResults((current) => ({ ...current, label: null }));
       setAiError("");
       return;
     }
+    const note = photoNoteRef.current;
+    photoNoteRef.current = "";
     setState((current) => ({
       ...current,
-      photos: [...current.photos, { d: localDateKey(), w: current.prof.w, img: image }].slice(-8),
+      photos: [
+        ...current.photos,
+        {
+          id: `ph-${Date.now()}`,
+          d: localDateKey(),
+          w: current.prof.w,
+          img: image,
+          note: note || undefined,
+          ts: Date.now(),
+        },
+      ].slice(-12),
     }));
-    notify("Foto guardada de forma privada en este dispositivo.");
+    notify("Foto agregada a tu avance (privada en este dispositivo).");
   }
 
-  async function requestPhoto(target: PhotoTarget) {
+  async function requestPhoto(target: PhotoTarget, note = "") {
     photoTargetRef.current = target;
+    photoNoteRef.current = target === "progress" ? note : "";
     try {
       sessionStorage.setItem("mr_photo_intent", target);
     } catch {
@@ -735,6 +942,10 @@ export default function App() {
     if (pedometerOn) {
       if (motionHandlerRef.current) window.removeEventListener("devicemotion", motionHandlerRef.current);
       motionHandlerRef.current = null;
+      stepDetectorRef.current?.destroy();
+      stepDetectorRef.current = null;
+      setGaitState("idle");
+      setGaitStreak(0);
       flushSensorSteps();
       if (isNativeApp()) {
         try { await disableNativeSteps(); } catch { notify("No se pudo detener el servicio de pasos."); return; }
@@ -754,7 +965,7 @@ export default function App() {
         setStepStatus("");
         const reading = await readNativeSteps();
         if (reading) syncAutomaticSteps(reading.date, reading.steps);
-        notify(stepPlatform() === "android" ? "El conteo seguirá activo con el teléfono bloqueado." : "Core Motion sumará pasos incluso cuando cierres la app.");
+        notify(stepPlatform() === "android" ? "Podómetro físico activo incluso con pantalla bloqueada." : "Core Motion sumará tus pasos reales automáticamente.");
       } catch (error) {
         setStepStatus(error instanceof Error ? error.message : "No se pudo activar el sensor.");
       }
@@ -770,7 +981,7 @@ export default function App() {
       try {
         const permission = await motionType.requestPermission();
         if (permission !== "granted") {
-          setStepStatus("Necesitas permitir el movimiento para usar el podómetro del navegador.");
+          setStepStatus("Necesitas permitir el movimiento para usar el podómetro.");
           return;
         }
       } catch {
@@ -779,29 +990,26 @@ export default function App() {
       }
     }
 
-    let recovering = false;
+    stepDetectorRef.current?.destroy();
+    const detector = new StepDetector({
+      onSteps: (count) => {
+        pendingStepsRef.current += count;
+      },
+      onState: (nextState, streak) => {
+        setGaitState(nextState);
+        setGaitStreak(streak);
+      },
+    });
+    stepDetectorRef.current = detector;
+
     const onMotion = (event: DeviceMotionEvent) => {
-      const acceleration = event.acceleration;
-      let magnitude: number;
-      if (acceleration?.x !== null && acceleration?.x !== undefined) {
-        magnitude = Math.hypot(acceleration.x, acceleration.y ?? 0, acceleration.z ?? 0);
-      } else {
-        const gravity = event.accelerationIncludingGravity;
-        if (gravity?.x === null || gravity?.x === undefined) return;
-        magnitude = Math.abs(Math.hypot(gravity.x, gravity.y ?? 0, gravity.z ?? 0) - 9.81);
-      }
-      if (magnitude < 0.65) recovering = false;
-      if (magnitude > 1.35 && !recovering && Date.now() - lastStepRef.current > 330) {
-        recovering = true;
-        lastStepRef.current = Date.now();
-        pendingStepsRef.current += 1;
-      }
+      detector.process(event);
     };
     motionHandlerRef.current = onMotion;
     window.addEventListener("devicemotion", onMotion);
     setPedometerOn(true);
     setStepStatus("");
-    notify("Sensor activo. Lleva el móvil contigo para estimar pasos.");
+    notify("Podómetro activo con filtro de caminata (exige 4 pasos rítmicos reales).");
   }
 
   async function saveProfile(values: ProfileFormValues) {
@@ -1002,6 +1210,7 @@ export default function App() {
         const reminder = due[0];
         setActiveAlert({ title: reminder.title, body: reminder.body, tab: reminder.tab });
         playChime();
+        showSystemWebNotification(reminder.title, reminder.body);
       }
     }, 12000);
     return () => window.clearInterval(interval);
@@ -1065,25 +1274,32 @@ export default function App() {
 
 
   useEffect(() => {
-    const onBeforeInstall = (event: Event) => {
-      event.preventDefault();
-      setInstallPrompt(event as BeforeInstallPromptEvent);
-    };
-    const onInstalled = () => {
-      setInstallPrompt(null);
-      setIsStandalone(true);
-      notify("¡Mi Ritual quedó instalada en tu pantalla de inicio!");
-    };
-    window.addEventListener("beforeinstallprompt", onBeforeInstall);
+    let active = true;
+    void refreshPermissions().then((status) => {
+      if (!active) return;
+      if (!stateRef.current.permissionsAsked && (isNativeApp() || status.display === "prompt")) {
+        // Mostrar solicitud de permisos amigable una vez al iniciar la app
+        window.setTimeout(() => {
+          if (active && !stateRef.current.permissionsAsked) {
+            setModal((current) => current ?? "permissions");
+          }
+        }, 700);
+      }
+    });
+    const onInstalled = () => setIsStandalone(true);
+    const onFocus = () => { void refreshPermissions(); };
     window.addEventListener("appinstalled", onInstalled);
+    window.addEventListener("focus", onFocus);
     return () => {
-      window.removeEventListener("beforeinstallprompt", onBeforeInstall);
+      active = false;
       window.removeEventListener("appinstalled", onInstalled);
+      window.removeEventListener("focus", onFocus);
     };
   }, []);
 
   useEffect(() => () => {
     if (motionHandlerRef.current) window.removeEventListener("devicemotion", motionHandlerRef.current);
+    stepDetectorRef.current?.destroy();
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
   }, []);
 
@@ -1110,8 +1326,8 @@ export default function App() {
         <div className="sidebar-spacer" />
         {!isNativeApp() && (
           <button className="sidebar-install-btn" onClick={() => setModal("install")}>
-            <Download size={15} />
-            <span>Descargar / Instalar App</span>
+            <Smartphone size={15} />
+            <span>Poner en mi celular</span>
           </button>
         )}
         <div className="sidebar-note"><div><Sparkles size={17} /></div><p>Lo pequeño, hecho con cariño, también es progreso.</p></div>
@@ -1130,19 +1346,8 @@ export default function App() {
             <div className="topbar-date"><span>HOY</span><strong>{dateLabel}</strong></div>
           </div>
           <div className="topbar-actions">
-            {!isNativeApp() && (
-              <button
-                className="top-pill-action top-pill-install"
-                onClick={() => setModal("install")}
-                title="Descargar o instalar Mi Ritual en tu celular o computador"
-                aria-label="Descargar o instalar aplicación"
-              >
-                <Download size={15} />
-                <span>Descargar</span>
-              </button>
-            )}
             <button
-              className={`top-pill-action ${state.al.nativeOn ? "notifications-on" : ""}`}
+              className={`top-pill-action ${state.al.nativeOn || notifPerm === "granted" ? "notifications-on" : ""}`}
               onClick={() => setModal("alerts")}
               title="Configurar horarios y alarmas diarias"
               aria-label="Configurar horarios y alarmas"
@@ -1174,7 +1379,26 @@ export default function App() {
         </header>
 
         <div className="page-content">
-          {tab === "hoy" && <DashboardView state={state} day={day} score={dayScore} welcomeQuote={welcomeQuote} onScan={openInspector} onNavigate={navigateTo} onHabit={toggleHabit} onWater={addWater} onSteps={addSteps} onWorkout={startWorkout} onCalendar={openCalendar} onAlerts={() => setModal("alerts")} />}
+          {tab === "hoy" && (
+            <DashboardView
+              state={state}
+              day={day}
+              score={dayScore}
+              streak={activeStreak}
+              welcomeQuote={welcomeQuote}
+              onScan={openInspector}
+              onNavigate={navigateTo}
+              onHabit={toggleHabit}
+              onWater={addWater}
+              onSteps={addSteps}
+              onWorkout={startWorkout}
+              onCalendar={openCalendar}
+              onAlerts={() => setModal("alerts")}
+              onOpenFoodLog={() => setModal("foodlog")}
+              onDeleteMeal={deleteMealLog}
+              onMood={setDayMood}
+            />
+          )}
           {tab === "ayuno" && <FastingView
             state={state}
             day={day}
@@ -1186,6 +1410,7 @@ export default function App() {
             plateResult={plateResult}
             visionResults={visionResults}
             aiBusy={aiBusy}
+            aiProgress={aiProgress}
             aiError={aiError}
             onProtocol={setFastProtocol}
             onCustomHours={(hours) => setState((current) => ({ ...current, fast: { ...current.fast, cust: hours } }))}
@@ -1202,6 +1427,8 @@ export default function App() {
             marketPlan={state.marketPlan ?? []}
             marketCustom={state.marketCustom ?? []}
             marketPrices={state.marketPrices ?? {}}
+            marketTier={state.marketTier ?? "economico"}
+            onMarketTier={setMarketTier}
             onAddToPantry={addToPantry}
             onRemoveFromPantry={removeFromPantry}
             onAddBasics={addBasicsToPantry}
@@ -1212,6 +1439,7 @@ export default function App() {
             onUpdateMarketPrice={updateMarketPrice}
             onAnalyze={(kind) => void analyzePhoto(kind)}
             onRegisterVision={registerVision}
+            onAiConfigSaved={(msg) => notify(msg)}
             onOpenProfile={() => setModal("profile")}
             onToggleMarket={toggleMarketItem}
             onRemoveFromMarket={removeFromMarket}
@@ -1222,16 +1450,57 @@ export default function App() {
             onOpenRecipe={setRecipeKey}
             onAddRecipeToDay={addRecipeToDay}
           />}
-          {tab === "oficina" && <OfficeView state={state} day={day} pedometerOn={pedometerOn} stepPlatform={stepPlatform()} stepStatus={stepStatus} onTogglePedometer={() => void togglePedometer()} onSteps={addSteps} onWorkout={startWorkout} onExerciseModel={setExerciseModel} />}
-          {tab === "cuidado" && <CareView state={state} day={day} onWater={addWater} onSleep={(hours) => updateDay((current) => ({ ...current, slp: hours }))} onHabit={toggleHabit} />}
-          {tab === "progreso" && <ProgressView state={state} onWeight={saveWeight} onPhoto={requestPhoto} onRemovePhotos={removePhotos} />}
+          {tab === "oficina" && (
+            <OfficeView
+              state={state}
+              day={day}
+              pedometerOn={pedometerOn}
+              gaitState={gaitState}
+              gaitStreak={gaitStreak}
+              stepPlatform={stepPlatform()}
+              stepStatus={stepStatus}
+              onTogglePedometer={() => void togglePedometer()}
+              onOpenPermissions={() => setModal("permissions")}
+              onSteps={addSteps}
+              onWorkout={startWorkout}
+              onExerciseModel={setExerciseModel}
+            />
+          )}
+          {tab === "cuidado" && (
+            <CareView
+              state={state}
+              day={day}
+              onWater={addWater}
+              onSleep={(hours) => updateDay((current) => ({ ...current, slp: hours, slpLogged: true }))}
+              onSleepQuality={setSleepQuality}
+              onSleepSchedule={setSleepSchedule}
+              onToggleSkinStep={toggleSkinStep}
+            />
+          )}
+          {tab === "progreso" && (
+            <ProgressView
+              state={state}
+              onWeight={saveWeight}
+              onDeleteWeight={deleteWeight}
+              onSaveMeasure={saveMeasure}
+              onDeleteMeasure={deleteMeasure}
+              onPhoto={requestPhoto}
+              onDeletePhoto={deletePhoto}
+              onRemovePhotos={removePhotos}
+              onOpenSummary={(before, after) => {
+                setSummaryIndices({ before, after });
+                setModal("progress-summary");
+              }}
+              onNavigate={navigateTo}
+            />
+          )}
         </div>
 
         <footer className="main-footer">
           <span>Mi Ritual</span>
           {!isNativeApp() && (
-            <button type="button" className="text-button" onClick={() => setModal("install")}>
-              <Download size={13} /> Descargar / Instalar App
+            <button type="button" className="text-button mobile-only-guide-btn" onClick={() => setModal("install")}>
+              <Smartphone size={13} /> Poner en mi celular
             </button>
           )}
           <span>Hecho para acompañarte, no para exigirte.</span>
@@ -1241,23 +1510,60 @@ export default function App() {
       <nav className="mobile-nav" aria-label="Navegación móvil">
         {NAV_ITEMS.map((item) => {
           const Icon = item.Icon;
-          return <button key={item.id} className={`mobile-nav-item ${tab === item.id ? "active" : ""}`} onClick={() => navigateTo(item.id)} aria-current={tab === item.id ? "page" : undefined}>
-            <Icon size={19} strokeWidth={1.8} /><span>{item.id === "ayuno" ? "Comida" : item.id === "oficina" ? "Oficina" : item.id === "cuidado" ? "Cuidado" : item.label}</span>
-          </button>;
+          const shortLabel =
+            item.id === "ayuno" ? "Comida"
+              : item.id === "oficina" ? "Oficina"
+                : item.id === "cuidado" ? "Cuidado"
+                  : item.label;
+          return (
+            <button key={item.id} className={`mobile-nav-item ${tab === item.id ? "active" : ""}`} onClick={() => navigateTo(item.id)} aria-current={tab === item.id ? "page" : undefined}>
+              <Icon size={19} strokeWidth={1.8} />
+              <span>{shortLabel}</span>
+            </button>
+          );
         })}
       </nav>
 
       <input ref={fileInputRef} type="file" accept="image/*" className="visually-hidden" onChange={(event) => void handleFileChange(event)} />
       {modal === "profile" && <ProfileDialog state={state} onSave={saveProfile} onLogin={switchAccount} onClose={() => setModal(null)} />}
-      {modal === "alerts" && <AlertsDialog state={state} isNative={isNativeApp()} isAndroid={Capacitor.getPlatform() === "android"} onSave={(values) => saveAlertSettings(values)} onToggleNative={() => void toggleNativeNotifications()} onExportCalendar={openCalendar} onOpenExactSettings={() => void openExactAlarmSettings().catch(() => notify("No se pudieron abrir los ajustes de alarmas."))} onClose={() => setModal(null)} />}
-      {modal === "install" && (
-        <InstallDialog
-          canPromptInstall={Boolean(installPrompt)}
-          isStandalone={isStandalone}
-          onTriggerInstall={() => void triggerPwaInstall()}
-          onDownloadBackup={downloadBackup}
-          onImportBackup={importBackup}
-          onCopyText={copyText}
+      {modal === "alerts" && (
+        <AlertsDialog
+          state={state}
+          isNative={isNativeApp()}
+          isAndroid={Capacitor.getPlatform() === "android"}
+          notifPerm={notifPerm}
+          exactPerm={exactPerm}
+          onSave={(values) => saveAlertSettings(values)}
+          onToggleNative={() => void toggleNativeNotifications()}
+          onRequestNotifPerm={() => void handleRequestNotifPermission()}
+          onTestAlert={triggerTestAlarm}
+          onExportCalendar={openCalendar}
+          onOpenExactSettings={() => void openExactAlarmSettings().catch(() => notify("No se pudieron abrir los ajustes de alarmas."))}
+          onClose={() => setModal(null)}
+        />
+      )}
+      {modal === "install" && <InstallDialog isStandalone={isStandalone} onClose={() => setModal(null)} />}
+      {modal === "foodlog" && <FoodLogDialog onAddMeal={addMealLog} onClose={() => setModal(null)} />}
+      {modal === "permissions" && (
+        <PermissionsDialog
+          isNative={isNativeApp()}
+          isAndroid={Capacitor.getPlatform() === "android"}
+          notifPerm={notifPerm}
+          exactPerm={exactPerm}
+          pedometerOn={pedometerOn}
+          onRequestNotif={() => void handleRequestNotifPermission()}
+          onOpenExactSettings={() => void openExactAlarmSettings().catch(() => notify("No se pudieron abrir los ajustes de alarmas."))}
+          onEnableSteps={() => void togglePedometer()}
+          onEnableAll={() => void handleEnableAllPermissions()}
+          onDismiss={dismissPermissionsModal}
+        />
+      )}
+      {modal === "progress-summary" && (
+        <ProgressSummaryDialog
+          state={state}
+          initialBeforeIdx={summaryIndices.before}
+          initialAfterIdx={summaryIndices.after}
+          onAddPhoto={() => void requestPhoto("progress")}
           onClose={() => setModal(null)}
         />
       )}

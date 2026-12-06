@@ -1,8 +1,7 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   Activity,
   ArrowRight,
-  Camera,
   CalendarDays,
   Check,
   CheckCircle2,
@@ -11,23 +10,19 @@ import {
   Clock3,
   Droplets,
   Dumbbell,
+  Flame,
   Footprints,
   Heart,
-  ImagePlus,
   Info,
   Leaf,
-  Minus,
   Moon,
   Pause,
   Play,
   Plus,
   RotateCcw,
-  Scale,
-  Sparkles,
   Sun,
   Timer,
-  TrendingDown,
-  TrendingUp,
+  Trash2,
   Users,
   Utensils,
   X,
@@ -39,23 +34,36 @@ import {
   formatDuration,
   getProtocol,
   getReminders,
+  getSleepFeedback,
   getStage,
   minutesFromTime,
   resolveExercisePhoto,
   type AppState,
   type DayRecord,
   type ExerciseModelMode,
+  type MarketTier,
   type TabId,
 } from "../lib/ritual";
+import {
+  MOOD_OPTIONS,
+  computeDayMacros,
+  computeMacroTargets,
+  estimateBurnedKcal,
+} from "../lib/insights";
 import { FoodInspector } from "./FoodInspector";
 import { PantryKitchen } from "./PantryKitchen";
 import type { VisionKind, VisionResult } from "../lib/foodAi";
-import type { PantryIngredient } from "../lib/pantry";
+import type { PantryIngredient, SuggestedPlanId } from "../lib/pantry";
+import type { GaitState } from "../lib/stepDetector";
+
+export { CareStudio as CareView } from "./CareStudio";
+export { ProgressStudio as ProgressView } from "./ProgressStudio";
 
 type DashboardProps = {
   state: AppState;
   day: DayRecord;
   score: number;
+  streak: number;
   onNavigate: (tab: TabId) => void;
   onHabit: (index: number) => void;
   onWater: (amount: number) => void;
@@ -63,6 +71,9 @@ type DashboardProps = {
   onWorkout: (id: string) => void;
   onCalendar: () => void;
   onAlerts: () => void;
+  onOpenFoodLog: () => void;
+  onDeleteMeal: (index: number) => void;
+  onMood: (mood: 1 | 2 | 3 | 4 | 5) => void;
   welcomeQuote: string;
   onScan: () => void;
 };
@@ -87,9 +98,11 @@ type FastingProps = {
   onAddPlate: () => void;
   visionResults: { plate: VisionResult | null; label: VisionResult | null };
   aiBusy: boolean;
+  aiProgress: string;
   aiError: string;
   onAnalyze: (kind: VisionKind) => void;
   onRegisterVision: (result: VisionResult) => void;
+  onAiConfigSaved: (message: string) => void;
   onOpenProfile: () => void;
   pantry: PantryIngredient[];
   selectedRecipes: string[];
@@ -97,12 +110,14 @@ type FastingProps = {
   marketPlan: { id: string; source?: string }[];
   marketCustom: { id: string; n: string; a: string; q: string; cop: number }[];
   marketPrices: Record<string, number>;
+  marketTier: MarketTier;
+  onMarketTier: (tier: MarketTier) => void;
   onAddToPantry: (name: string, aisle: string) => void;
   onRemoveFromPantry: (id: string) => void;
   onAddBasics: () => void;
   onToggleRecipe: (key: string) => void;
   onPlanMarketItems: (ids: string[], source: string) => void;
-  onApplySuggestedPlan: (planId: "esencial" | "completo") => void;
+  onApplySuggestedPlan: (planId: SuggestedPlanId) => void;
   onAddCustomMarketItem: (name: string, aisle: string, cop: number) => void;
   onUpdateMarketPrice: (id: string, cop: number) => void;
   onToggleMarket: (id: string) => void;
@@ -119,34 +134,18 @@ type OfficeProps = {
   state: AppState;
   day: DayRecord;
   pedometerOn: boolean;
+  gaitState: GaitState;
+  gaitStreak: number;
   stepPlatform: string;
   stepStatus: string;
   onTogglePedometer: () => void;
+  onOpenPermissions: () => void;
   onSteps: (amount: number) => void;
   onWorkout: (id: string, initialStep?: number) => void;
   onExerciseModel: (mode: ExerciseModelMode) => void;
 };
 
-type CareProps = {
-  state: AppState;
-  day: DayRecord;
-  onWater: (amount: number) => void;
-  onSleep: (hours: number) => void;
-  onHabit: (index: number) => void;
-};
 
-type ProgressProps = {
-  state: AppState;
-  onWeight: (weight: number) => void;
-  onPhoto: (target: "plate" | "progress") => void;
-  onRemovePhotos: () => void;
-};
-
-const formatShortDate = (value: string) => {
-  const [year, month, day] = value.split("-").map(Number);
-  if (!year || !month || !day) return value;
-  return new Intl.DateTimeFormat("es-CO", { day: "numeric", month: "short" }).format(new Date(year, month - 1, day));
-};
 
 function SectionHeading({ eyebrow, title, children }: { eyebrow: string; title: string; children?: ReactNode }) {
   return (
@@ -177,6 +176,7 @@ export function DashboardView({
   state,
   day,
   score,
+  streak,
   onNavigate,
   onHabit,
   onWater,
@@ -184,12 +184,21 @@ export function DashboardView({
   onWorkout,
   onCalendar,
   onAlerts,
+  onOpenFoodLog,
+  onDeleteMeal,
+  onMood,
   welcomeQuote,
   onScan,
 }: DashboardProps) {
+  const [diaryOpen, setDiaryOpen] = useState(false);
   const waterRatio = Math.min(1, day.w / Math.max(1, state.prof.wGoal));
-  const calorieTotal = day.meals.reduce((sum, meal) => sum + meal.k, 0);
-  const calorieRatio = Math.min(1, calorieTotal / Math.max(1, state.prof.kcal));
+  const macros = computeDayMacros(day);
+  const macroTargets = computeMacroTargets(state.prof.kcal, state.prof.w);
+  const burnedKcal = estimateBurnedKcal(day.s, day.m, state.prof.w);
+  const calorieTotal = macros.k;
+  const netAllowance = state.prof.kcal + burnedKcal;
+  const remainingKcal = netAllowance - calorieTotal;
+  const calorieRatio = Math.min(1, calorieTotal / Math.max(1, netAllowance));
   const stepRatio = Math.min(1, day.s / Math.max(1, state.prof.sGoal));
   const circumference = 2 * Math.PI * 45;
   const reminders = getReminders(state);
@@ -200,7 +209,14 @@ export function DashboardView({
 
   return (
     <div className="view view-home">
-      <div className="today-kicker"><span className="today-dot" />{date}</div>
+      <div className="today-kicker-bar">
+        <div className="today-kicker"><span className="today-dot" />{date}</div>
+        {streak > 0 && (
+          <button type="button" className="today-streak-pill" onClick={() => onNavigate("progreso")}>
+            <Flame size={12} /> Racha: <b>{streak} {streak === 1 ? "día" : "días"}</b>
+          </button>
+        )}
+      </div>
       <section className="welcome-hero">
         <div className="welcome-copy">
           <span className="hero-brand"><img src="/icon.svg" alt="" /><span>Mi Ritual<small>UN ESPACIO PARA TI</small></span></span>
@@ -243,7 +259,7 @@ export function DashboardView({
           <div className="metric-head"><span className="metric-icon metric-meal"><Utensils size={17} /></span><span>Alimentación</span></div>
           <div className="metric-value">{calorieTotal}<small> / {state.prof.kcal} kcal aprox.</small></div>
           <div className="thin-progress"><span className="progress-warm" style={{ width: `${calorieRatio * 100}%` }} /></div>
-          <button className="metric-action" onClick={() => onNavigate("ayuno")}><Plus size={14} /> Registrar comida</button>
+          <button className="metric-action" onClick={onOpenFoodLog}><Plus size={14} /> Registrar alimento</button>
         </div>
         <div className="metric-cell">
           <div className="metric-head"><span className="metric-icon metric-steps"><Footprints size={17} /></span><span>Movimiento</span></div>
@@ -251,6 +267,125 @@ export function DashboardView({
           <div className="thin-progress"><span className="progress-olive" style={{ width: `${stepRatio * 100}%` }} /></div>
           <button className="metric-action" onClick={() => onSteps(500)}><Plus size={14} /> Sumar 500 pasos</button>
         </div>
+        <div className="metric-cell">
+          <div className="metric-head"><span className="metric-icon metric-sleep"><Moon size={17} /></span><span>Descanso</span></div>
+          <div className="metric-value">{day.slpLogged ? day.slp.toFixed(1).replace(".0", "") : "—"}<small>{day.slpLogged ? ` h · ${getSleepFeedback(day.slp).badge}` : " sin registrar hoy"}</small></div>
+          <div className="thin-progress"><span className="progress-sleep" style={{ width: `${day.slpLogged ? Math.min(100, (day.slp / 8) * 100) : 0}%` }} /></div>
+          <button className="metric-action" onClick={() => onNavigate("cuidado")}><ArrowRight size={13} /> {day.slpLogged ? "Ver impacto" : "Registrar sueño"}</button>
+        </div>
+      </section>
+
+      {/* Balance calórico y macros (estilo MyFitnessPal) + Diario editable */}
+      <section className="mfp-balance-card" aria-label="Balance calórico y macronutrientes de hoy">
+        <div className="mfp-head">
+          <div>
+            <span className="eyebrow">BALANCE CALÓRICO Y MACROS</span>
+            <h2>
+              {remainingKcal >= 0
+                ? <>Te quedan <b>{remainingKcal.toLocaleString("es-CO")}</b> kcal</>
+                : <>Te pasaste <b>{Math.abs(remainingKcal).toLocaleString("es-CO")}</b> kcal aprox.</>}
+            </h2>
+          </div>
+          <div className="mfp-head-actions">
+            <button type="button" className="button button-primary" onClick={onOpenFoodLog}>
+              <Plus size={15} /> Sumar alimento
+            </button>
+            <button type="button" className="button button-outline" onClick={onScan}>
+              Escanear foto
+            </button>
+          </div>
+        </div>
+
+        <div className="mfp-equation">
+          <div className="mfp-eq-box">
+            <strong>{state.prof.kcal.toLocaleString("es-CO")}</strong>
+            <small>Meta base</small>
+          </div>
+          <span className="mfp-op">−</span>
+          <div className="mfp-eq-box">
+            <strong>{calorieTotal.toLocaleString("es-CO")}</strong>
+            <small>Comidas ({day.meals.length})</small>
+          </div>
+          <span className="mfp-op">+</span>
+          <div className="mfp-eq-box is-burn">
+            <strong>{burnedKcal.toLocaleString("es-CO")}</strong>
+            <small>Actividad</small>
+          </div>
+          <span className="mfp-op">=</span>
+          <div className={`mfp-eq-box is-rem ${remainingKcal < 0 ? "is-over" : ""}`}>
+            <strong>{remainingKcal.toLocaleString("es-CO")}</strong>
+            <small>{remainingKcal >= 0 ? "Restantes" : "Extra"}</small>
+          </div>
+        </div>
+
+        <div className="mfp-macros-grid">
+          <div className="mfp-macro">
+            <div className="mfp-macro-top">
+              <span>Proteína</span>
+              <b>{macros.p} g <small>/ {macroTargets.proteinG} g</small></b>
+            </div>
+            <div className="mfp-macro-bar"><i className="is-prot" style={{ width: `${Math.min(100, (macros.p / Math.max(1, macroTargets.proteinG)) * 100)}%` }} /></div>
+          </div>
+          <div className="mfp-macro">
+            <div className="mfp-macro-top">
+              <span>Carbohidratos</span>
+              <b>{macros.c} g <small>/ {macroTargets.carbsG} g</small></b>
+            </div>
+            <div className="mfp-macro-bar"><i className="is-carb" style={{ width: `${Math.min(100, (macros.c / Math.max(1, macroTargets.carbsG)) * 100)}%` }} /></div>
+          </div>
+          <div className="mfp-macro">
+            <div className="mfp-macro-top">
+              <span>Grasas buenas</span>
+              <b>{macros.g} g <small>/ {macroTargets.fatG} g</small></b>
+            </div>
+            <div className="mfp-macro-bar"><i className="is-fat" style={{ width: `${Math.min(100, (macros.g / Math.max(1, macroTargets.fatG)) * 100)}%` }} /></div>
+          </div>
+        </div>
+
+        <div className="mfp-diary-footer">
+          <button type="button" className="text-button" onClick={() => setDiaryOpen((v) => !v)} aria-expanded={diaryOpen}>
+            {day.meals.length === 0
+              ? "Aún no registras comidas hoy · abre el buscador arriba"
+              : `${diaryOpen ? "Ocultar" : "Ver"} diario de hoy (${day.meals.length} ${day.meals.length === 1 ? "registro" : "registros"})`}
+            {day.meals.length > 0 && <ChevronRight size={14} className={diaryOpen ? "rot-90" : ""} />}
+          </button>
+          <div className="mood-inline" role="group" aria-label="¿Cómo está tu energía hoy?">
+            <span>Energía hoy:</span>
+            {MOOD_OPTIONS.map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                className={day.mood === opt.value ? "active" : ""}
+                onClick={() => onMood(opt.value)}
+                title={opt.label}
+                aria-pressed={day.mood === opt.value}
+              >
+                {opt.short}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {diaryOpen && day.meals.length > 0 && (
+          <ul className="mfp-diary-list">
+            {day.meals.map((meal, idx) => (
+              <li key={meal.id ?? `${meal.n}-${idx}`}>
+                <div>
+                  <strong>{meal.n}</strong>
+                  <small>
+                    {meal.cat ? `${meal.cat} · ` : ""}
+                    {meal.time ? `${meal.time} · ` : ""}
+                    {meal.p !== undefined ? `P ${meal.p}g · C ${meal.c ?? 0}g · G ${meal.g ?? 0}g` : "Macros estimados"}
+                  </small>
+                </div>
+                <span className="mfp-meal-kcal">{meal.k} kcal</span>
+                <button type="button" className="wh-del" onClick={() => onDeleteMeal(idx)} aria-label={`Eliminar ${meal.n}`}>
+                  <Trash2 size={13} />
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
       </section>
 
       <div className="dashboard-columns">
@@ -322,9 +457,11 @@ export function FastingView({
   onAddPlate,
   visionResults,
   aiBusy,
+  aiProgress,
   aiError,
   onAnalyze,
   onRegisterVision,
+  onAiConfigSaved,
   onOpenProfile,
   pantry,
   selectedRecipes,
@@ -332,6 +469,8 @@ export function FastingView({
   marketPlan,
   marketCustom,
   marketPrices,
+  marketTier,
+  onMarketTier,
   onAddToPantry,
   onRemoveFromPantry,
   onAddBasics,
@@ -419,7 +558,26 @@ export function FastingView({
           )}
         </section>
 
-        <FoodInspector allergies={state.prof.allergies ?? ""} platePhoto={platePhoto} labelPhoto={labelPhoto} ingredientsPhoto={ingredientsPhoto} selectedPlate={selectedPlate} plateResult={plateResult} visionResults={visionResults} aiBusy={aiBusy} aiError={aiError} onPhoto={onPhoto} onTogglePlate={onTogglePlate} onEvaluatePlate={onEvaluatePlate} onAddPlate={onAddPlate} onAnalyze={onAnalyze} onRegisterVision={onRegisterVision} onEditProfile={onOpenProfile} />
+        <FoodInspector
+          allergies={state.prof.allergies ?? ""}
+          platePhoto={platePhoto}
+          labelPhoto={labelPhoto}
+          ingredientsPhoto={ingredientsPhoto}
+          selectedPlate={selectedPlate}
+          plateResult={plateResult}
+          visionResults={visionResults}
+          aiBusy={aiBusy}
+          aiProgress={aiProgress}
+          aiError={aiError}
+          onPhoto={onPhoto}
+          onTogglePlate={onTogglePlate}
+          onEvaluatePlate={onEvaluatePlate}
+          onAddPlate={onAddPlate}
+          onAnalyze={onAnalyze}
+          onRegisterVision={onRegisterVision}
+          onEditProfile={onOpenProfile}
+          onAiConfigSaved={onAiConfigSaved}
+        />
       </div>
 
       <PantryKitchen
@@ -430,6 +588,8 @@ export function FastingView({
         marketPlan={marketPlan}
         marketCustom={marketCustom}
         marketPrices={marketPrices}
+        marketTier={marketTier}
+        onMarketTier={onMarketTier}
         onAddToPantry={onAddToPantry}
         onRemoveFromPantry={onRemoveFromPantry}
         onAddBasics={onAddBasics}
@@ -460,26 +620,67 @@ const MODEL_OPTIONS: { id: ExerciseModelMode; label: string }[] = [
   { id: "mixed", label: "Mixto" },
 ];
 
-export function OfficeView({ state, day, pedometerOn, stepPlatform, stepStatus, onTogglePedometer, onSteps, onWorkout, onExerciseModel }: OfficeProps) {
+export function OfficeView({
+  state,
+  day,
+  pedometerOn,
+  gaitState,
+  gaitStreak,
+  stepPlatform,
+  stepStatus,
+  onTogglePedometer,
+  onOpenPermissions,
+  onSteps,
+  onWorkout,
+  onExerciseModel,
+}: OfficeProps) {
   const stepPercent = Math.min(100, (day.s / Math.max(1, state.prof.sGoal)) * 100);
   const modelMode: ExerciseModelMode = state.exerciseModel ?? "profile";
   const profileSexLabel = state.prof.sex === "M" ? "Hombre" : "Mujer";
+  const gaitLabel =
+    stepPlatform !== "web"
+      ? "Sensor físico de pasos activo"
+      : gaitState === "walking"
+        ? "Caminata real detectada · contando"
+        : gaitState === "detecting"
+          ? `Verificando ritmo (${gaitStreak}/4 pasos)…`
+          : "En reposo · ignora giros y sacudidas";
 
   return (
     <div className="view">
       <PageHeading eyebrow="MOVIMIENTO COTIDIANO" title="Oficina y pasos" description="Pequeños cortes en el día ayudan a que el trabajo no sea una postura fija." />
       <section className="step-panel">
         <div className="step-main">
-          <span className="eyebrow">PASOS DE HOY</span>
-          <div className="step-count">{day.s.toLocaleString("es-CO")}<small> pasos</small></div>
-          <p>Meta orientativa: {state.prof.sGoal.toLocaleString("es-CO")} pasos</p>
+          <div className="step-eyebrow-row">
+            <span className="eyebrow">PASOS DE HOY</span>
+            {pedometerOn && (
+              <span className={`gait-pill gait-${stepPlatform !== "web" ? "walking" : gaitState}`}>
+                <i /> {gaitLabel}
+              </span>
+            )}
+          </div>
+          <div className="step-count">{day.s.toLocaleString("es-CO")}<small> pasos · {day.m} min de pausas</small></div>
+          <p>Meta orientativa: {state.prof.sGoal.toLocaleString("es-CO")} pasos (~{((day.s * 0.72) / 1000).toFixed(2)} km aprox.)</p>
           <div className="step-progress"><span style={{ width: `${stepPercent}%` }} /></div>
           <div className="step-actions">
-            <button className={`button ${pedometerOn ? "button-primary" : "button-outline"}`} onClick={onTogglePedometer}><Activity size={16} />{pedometerOn ? "Desactivar conteo" : "Activar pasos automáticos"}</button>
+            <button className={`button ${pedometerOn ? "button-primary" : "button-outline"}`} onClick={onTogglePedometer}>
+              <Activity size={16} />{pedometerOn ? "Desactivar conteo" : "Activar pasos automáticos"}
+            </button>
             <button className="button button-outline" onClick={() => onSteps(500)}><Plus size={16} /> 500 pasos</button>
             <button className="button button-outline" onClick={() => onSteps(1000)}><Plus size={16} /> 1.000</button>
+            <button className="text-button step-perm-link" onClick={onOpenPermissions}>Permisos</button>
           </div>
-          <p className="sensor-note"><Info size={14} /><span><b>{pedometerOn ? "Conteo automático activado. " : "Actívalo una vez y da el permiso. "}</b>{stepPlatform === "android" ? "Android continúa con una notificación visible incluso con el móvil bloqueado; algunos fabricantes pueden pausarlo por ahorro de batería." : stepPlatform === "ios" ? "El iPhone registra pasos con Core Motion y Mi Ritual los sincroniza al volver a abrir la app." : "En el navegador cuenta solo mientras la página está abierta. Para segundo plano se necesita la app nativa."}{stepStatus ? ` ${stepStatus}` : ""} Los pasos manuales se suman aparte.</span></p>
+          <p className="sensor-note">
+            <Info size={14} />
+            <span>
+              <b>Filtro anti-pasos falsos:</b> {stepPlatform === "android"
+                ? "usa el chip podómetro de Android con notificación visible incluso con pantalla bloqueada."
+                : stepPlatform === "ios"
+                  ? "sincroniza tus pasos reales desde Core Motion al abrir o volver a la app."
+                  : "exige 4 pisadas verticales seguidas con ritmo regular antes de sumar. Mover o girar el celular de un lado a otro ya no cuenta pasos."}
+              {stepStatus ? ` ${stepStatus}` : ""}
+            </span>
+          </p>
         </div>
         <div className="step-orbit" aria-hidden="true"><Footprints size={34} strokeWidth={1.4} /><span>{Math.round(stepPercent)}%</span><small>de tu meta</small></div>
       </section>
@@ -555,129 +756,6 @@ export function OfficeView({ state, day, pedometerOn, stepPlatform, stepStatus, 
         ))}
       </div>
       <div className="movement-note"><Heart size={16} /><span>Toca cualquier foto para abrir ese movimiento o pulsa <b>Empezar</b> para la secuencia completa. Si algo duele, detén el ejercicio.</span></div>
-    </div>
-  );
-}
-
-export function CareView({ state, day, onWater, onSleep, onHabit }: CareProps) {
-  const waterPct = Math.min(100, (day.w / Math.max(1, state.prof.wGoal)) * 100);
-  return (
-    <div className="view">
-      <PageHeading eyebrow="CUIDADO PERSONAL" title="Piel, agua y descanso" description="Cuidarte no tiene que ser una rutina larga. Empieza por lo que puedas sostener." />
-      <div className="care-grid">
-        <section className="water-panel">
-          <div className="panel-topline"><div><span className="eyebrow">HIDRATACIÓN</span><h2>Un vaso a la vez</h2></div><div className="care-icon care-icon-water"><Droplets size={20} /></div></div>
-          <p className="panel-intro">Tu guía estimada es de {state.prof.wGoal} vasos de 250 ml. Ajusta según el clima, la actividad y cualquier indicación médica.</p>
-          <div className="water-big-count"><strong>{day.w}</strong><span>de {state.prof.wGoal} vasos</span></div>
-          <div className="water-progress"><span style={{ width: `${waterPct}%` }} /></div>
-          <div className="water-cups" aria-label="Registrar vasos de agua">
-            {Array.from({ length: state.prof.wGoal }, (_, index) => {
-              const number = index + 1;
-              const isFull = number <= day.w;
-              return <button key={number} className={`water-cup ${isFull ? "cup-full" : ""}`} onClick={() => onWater(number - day.w)} aria-label={`${isFull ? "Quitar" : "Registrar"} vaso ${number}`} aria-pressed={isFull}><Droplets size={18} /></button>;
-            })}
-          </div>
-          <div className="water-actions"><button className="button button-primary" onClick={() => onWater(1)}><Plus size={16} /> Registrar un vaso</button><button className="button button-outline" onClick={() => onWater(-1)} disabled={day.w <= 0}><Minus size={16} /> Restar</button></div>
-        </section>
-
-        <section className="sleep-panel">
-          <div className="panel-topline"><div><span className="eyebrow">DESCANSO</span><h2>¿Cómo dormiste?</h2></div><div className="care-icon care-icon-sleep"><Moon size={20} /></div></div>
-          <p className="panel-intro">Registra las horas aproximadas para observar tu propia tendencia, no para juzgar tu descanso.</p>
-          <div className="sleep-display"><strong>{day.slp.toFixed(1).replace(".0", "")}</strong><span>horas</span></div>
-          <input className="sleep-range" type="range" min="3" max="12" step="0.5" value={day.slp} onChange={(event) => onSleep(Number(event.target.value))} aria-label="Horas de sueño" />
-          <div className="range-ends"><span>3 h</span><span>12 h</span></div>
-          <div className="sleep-insight"><Sun size={17} /><span>Una rutina nocturna repetible puede ayudar a preparar el descanso.</span></div>
-          <div className="skincare-list">
-            {[1, 5].map((index) => {
-              const isDone = day.h.includes(index);
-              return <button key={index} className={`skincare-row ${isDone ? "is-done" : ""}`} onClick={() => onHabit(index)} aria-pressed={isDone}>
-                <span className="habit-check">{isDone && <Check size={13} />}</span><span>{HABITS[index]}</span><small>{index === 1 ? "AM" : "PM"}</small>
-              </button>;
-            })}
-          </div>
-        </section>
-      </div>
-      <section className="care-routine-note"><Sparkles size={18} /><div><strong>Menos pasos, más constancia.</strong><p>Limpieza suave, hidratante y protector solar por la mañana. Por la noche, retira el día con una rutina sencilla.</p></div></section>
-    </div>
-  );
-}
-
-export function ProgressView({ state, onWeight, onPhoto, onRemovePhotos }: ProgressProps) {
-  const [weightInput, setWeightInput] = useState(String(state.prof.w));
-  const [compare, setCompare] = useState(50);
-  useEffect(() => setWeightInput(String(state.prof.w)), [state.prof.w]);
-  const weights = state.weights.slice(-7);
-  const photos = state.photos;
-  const first = photos[0];
-  const last = photos[photos.length - 1];
-  const min = Math.min(...weights.map((item) => item.w), state.prof.w) - 1.5;
-  const max = Math.max(...weights.map((item) => item.w), state.prof.w) + 1.5;
-  const coordinates = weights.map((entry, index) => {
-    const x = weights.length === 1 ? 300 : 36 + (index / (weights.length - 1)) * 528;
-    const y = 22 + ((max - entry.w) / Math.max(1, max - min)) * 142;
-    return { ...entry, x, y };
-  });
-  const path = coordinates.map((point, index) => `${index === 0 ? "M" : "L"}${point.x},${point.y}`).join(" ");
-  const delta = weights.length > 1 ? weights[weights.length - 1].w - weights[0].w : 0;
-
-  function submitWeight(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const value = Number(weightInput);
-    if (value >= 30 && value <= 300) onWeight(value);
-  }
-
-  return (
-    <div className="view">
-      <PageHeading eyebrow="CAMBIOS QUE SE NOTAN CON TIEMPO" title="Tu progreso" description="Registra con calma. Una medida aislada no cuenta toda la historia." />
-      <div className="progress-grid">
-        <section className="weight-panel">
-          <div className="panel-topline"><div><span className="eyebrow">REGISTRO DE PESO</span><h2>Tu tendencia, no un veredicto</h2></div><div className="care-icon care-icon-weight"><Scale size={20} /></div></div>
-          <form className="weight-form" onSubmit={submitWeight}>
-            <label htmlFor="weight-entry">Peso de hoy</label>
-            <div className="weight-input-row"><input id="weight-entry" type="number" step="0.1" min="30" max="300" value={weightInput} onChange={(event) => setWeightInput(event.target.value)} /><span>kg</span><button className="button button-primary" type="submit">Guardar peso</button></div>
-          </form>
-          <div className="weight-current"><div><span>Tu último registro</span><strong>{weights.length ? `${weights[weights.length - 1].w.toFixed(1)} kg` : `${state.prof.w.toFixed(1)} kg`}</strong></div>
-            {weights.length > 1 && <span className={`weight-delta ${delta > 0 ? "delta-up" : "delta-down"}`}>{delta > 0 ? <TrendingUp size={15} /> : <TrendingDown size={15} />}{Math.abs(delta).toFixed(1)} kg desde el primero</span>}
-          </div>
-          <div className="chart-wrap">
-            {coordinates.length > 1 ? (
-              <svg className="weight-chart" viewBox="0 0 600 190" role="img" aria-label="Gráfico de los últimos registros de peso">
-                <line x1="26" y1="164" x2="580" y2="164" className="chart-baseline" />
-                <line x1="26" y1="93" x2="580" y2="93" className="chart-gridline" />
-                <path d={path} className="chart-line" />
-                {coordinates.map((point) => <g key={`${point.d}-${point.w}`}><circle cx={point.x} cy={point.y} r="5" className="chart-point" /><text x={point.x} y="183" textAnchor="middle">{formatShortDate(point.d)}</text></g>)}
-              </svg>
-            ) : <div className="chart-empty"><Activity size={20} /><span>Guarda otro registro para ver tu tendencia.</span></div>}
-          </div>
-          <p className="chart-caption">Registrar una vez por semana suele ser suficiente. El peso fluctúa naturalmente durante el día.</p>
-        </section>
-
-        <section className="photo-progress-panel">
-          <div className="panel-topline"><div><span className="eyebrow">CAMBIOS VISUALES</span><h2>Antes y ahora</h2></div><div className="care-icon care-icon-photo"><Camera size={20} /></div></div>
-          <p className="panel-intro">Las fotos son privadas y se almacenan solo en este dispositivo. Puedes eliminarlas cuando quieras.</p>
-          <div className="photo-actions"><button className="button button-outline photo-add-button" onClick={() => onPhoto("progress")}><Camera size={16} /> Añadir foto de hoy</button>{photos.length > 0 && <button className="text-button photo-delete-button" onClick={onRemovePhotos}><X size={14} /> Eliminar fotos</button>}</div>
-          {photos.length >= 2 && first && last ? (
-            <div className="compare-block">
-              <div className="comparison-stage">
-                <img className="comparison-base" src={first.img} alt={`Foto inicial del ${formatShortDate(first.d)}`} />
-                <img className="comparison-overlay" style={{ clipPath: `inset(0 0 0 ${compare}%)` }} src={last.img} alt={`Foto actual del ${formatShortDate(last.d)}`} />
-                <span className="compare-split" style={{ left: `${compare}%` }} />
-                <span className="compare-label compare-before">ANTES<br /><small>{formatShortDate(first.d)}</small></span>
-                <span className="compare-label compare-after">AHORA<br /><small>{formatShortDate(last.d)}</small></span>
-              </div>
-              <label className="compare-slider-label" htmlFor="compare-slider">Desliza para comparar</label>
-              <input id="compare-slider" type="range" min="5" max="95" value={compare} onChange={(event) => setCompare(Number(event.target.value))} aria-label="Deslizar para comparar las fotos" />
-              <div className="compare-meta"><span>{first.w.toFixed(1)} kg</span><span>{last.w.toFixed(1)} kg</span></div>
-            </div>
-          ) : photos.length === 1 && first ? (
-            <div className="single-photo"><img src={first.img} alt={`Foto de progreso del ${formatShortDate(first.d)}`} /><span>Primera foto · {formatShortDate(first.d)}</span><button className="photo-next-hint" onClick={() => onPhoto("progress")}><Plus size={14} /> Añadir otra para comparar</button></div>
-          ) : (
-            <button className="photo-empty" onClick={() => onPhoto("progress")}><span className="photo-empty-icon"><ImagePlus size={22} /></span><strong>Una foto cada 15 días</strong><span>Con luz y encuadre parecidos para comparar de forma honesta.</span><span className="text-button">Añadir primera foto <ArrowRight size={15} /></span></button>
-          )}
-          {photos.length > 0 && <div className="photo-count">{photos.length} {photos.length === 1 ? "foto guardada" : "fotos guardadas"}<span> · Privadas en este dispositivo</span></div>}
-        </section>
-      </div>
-      <section className="progress-disclaimer"><Info size={16} /><span>El progreso también puede verse en energía, descanso, fuerza y ánimo. Si el seguimiento del peso o las fotos te genera malestar, puedes dejar de registrarlos.</span></section>
     </div>
   );
 }

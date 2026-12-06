@@ -13,7 +13,29 @@ export type Profile = {
   allergies: string;
 };
 
-export type MealLog = { n: string; k: number };
+export type MealCategory = "desayuno" | "almuerzo" | "cena" | "snack" | "bebida";
+export type SleepQuality = "profundo" | "normal" | "ligero" | "malo";
+
+export type MealLog = {
+  id?: string;
+  n: string;
+  k: number;
+  p?: number;
+  c?: number;
+  g?: number;
+  cat?: MealCategory;
+  time?: string;
+};
+
+export type BodyMeasure = {
+  id: string;
+  d: string;
+  waist?: number;
+  hip?: number;
+  chest?: number;
+  arm?: number;
+  ts?: number;
+};
 
 export type DayRecord = {
   w: number;
@@ -24,17 +46,27 @@ export type DayRecord = {
   h: number[];
   meals: MealLog[];
   slp: number;
+  slpLogged?: boolean;
+  slpQuality?: SleepQuality;
+  bedTime?: string;
+  wakeTime?: string;
+  skinAm?: string[];
+  skinPm?: string[];
+  mood?: 1 | 2 | 3 | 4 | 5;
   fired: string[];
 };
 
-export type WeightEntry = { d: string; w: number };
-export type ProgressPhoto = { d: string; w: number; img: string };
+export type WeightEntry = { id?: string; d: string; w: number; ts?: number };
+export type ProgressPhoto = { id?: string; d: string; w: number; img: string; note?: string; ts?: number };
 export type ExerciseModelMode = "profile" | "F" | "M" | "mixed";
+export type MarketTier = "economico" | "supermercado";
 
 export type AppState = {
   ok: boolean;
   theme: "light" | "dark";
   exerciseModel?: ExerciseModelMode;
+  marketTier?: MarketTier;
+  permissionsAsked?: boolean;
   acc: { u: string; pin: boolean };
   prof: Profile;
   ofi: { s: string; e: string };
@@ -66,6 +98,7 @@ export type AppState = {
     hist: { d: string; h: string; f: string }[];
   };
   weights: WeightEntry[];
+  measures?: BodyMeasure[];
   photos: ProgressPhoto[];
   days: Record<string, DayRecord>;
 };
@@ -251,6 +284,8 @@ export function createDefaultState(): AppState {
     ok: true,
     theme: "light",
     exerciseModel: "profile",
+    marketTier: "economico",
+    permissionsAsked: false,
     acc: { u: "", pin: false },
     prof: { n: "", age: 32, sex: "F", w: 74, gw: 66, h: 165, kcal: 1600, wGoal: 10, sGoal: 8000, allergies: "" },
     ofi: { s: "08:30", e: "17:30" },
@@ -264,6 +299,7 @@ export function createDefaultState(): AppState {
     marketPrices: {},
     fast: { p: "16:8", cust: 15, rem: false, on: false, t0: 0, hist: [] },
     weights: [],
+    measures: [],
     photos: [],
     days: {},
   };
@@ -298,6 +334,7 @@ export function normalizeState(saved: Partial<AppState>): AppState {
     marketCustom: saved.marketCustom ?? base.marketCustom,
     marketPrices: saved.marketPrices ?? base.marketPrices,
     weights: saved.weights ?? base.weights,
+    measures: saved.measures ?? base.measures,
     photos: saved.photos ?? base.photos,
     days: saved.days ?? base.days,
   };
@@ -326,6 +363,151 @@ export function estimateTargets(profile: Profile): Pick<Profile, "kcal" | "wGoal
   const kcal = Math.max(1200, Math.round((bmr * 1.38 - 350) / 50) * 50);
   const wGoal = Math.max(6, Math.round((profile.w * 35) / 250));
   return { kcal, wGoal };
+}
+
+export function getSleepScoreRatio(hours: number): number {
+  if (hours >= 7 && hours <= 9) return 1;
+  if (hours >= 6.5 && hours < 7) return 0.85;
+  if (hours > 9 && hours <= 10) return 0.85;
+  if (hours >= 6 && hours < 6.5) return 0.7;
+  if (hours >= 5 && hours < 6) return 0.45;
+  if (hours > 10) return 0.65;
+  return 0.25;
+}
+
+export function computeDayScore(state: AppState, day: DayRecord) {
+  const habitsPts = Math.round((Math.min(day.h.length, HABITS.length) / HABITS.length) * 35);
+  const waterPts = Math.round(Math.min(1, day.w / Math.max(1, state.prof.wGoal)) * 25);
+  const movePts = Math.round(Math.min(1, (day.s + day.m * 180) / Math.max(1, state.prof.sGoal)) * 20);
+  const sleepPts = day.slpLogged ? Math.round(getSleepScoreRatio(day.slp) * 20) : 0;
+  return {
+    total: Math.min(100, habitsPts + waterPts + movePts + sleepPts),
+    habitsPts,
+    waterPts,
+    movePts,
+    sleepPts,
+  };
+}
+
+export function getSleepFeedback(hours: number) {
+  if (hours < 5.5) {
+    return {
+      tone: "low" as const,
+      badge: "Descanso muy corto",
+      energy: "Energía baja (~35%)",
+      impact: "Dormir tan poco suele aumentar el cansancio, la irritabilidad y los antojos de dulce durante el día.",
+      tip: "Hoy sé amable contigo: considera un ayuno más corto (12:12 o 14:10), toma 1–2 vasos extra de agua y prioriza acostarte más temprano.",
+      extraWater: 2,
+    };
+  }
+  if (hours < 7) {
+    return {
+      tone: "mid" as const,
+      badge: "Descanso ligero",
+      energy: "Energía moderada (~68%)",
+      impact: "Te alcanza para avanzar, aunque en la tarde podrías sentir bajón de foco o más hambre.",
+      tip: "Haz una pausa activa corta después de almorzar y elige una comida con buena proteína para sostener la energía.",
+      extraWater: 1,
+    };
+  }
+  if (hours <= 9) {
+    return {
+      tone: "great" as const,
+      badge: "Descanso óptimo",
+      energy: "Energía alta (~95%)",
+      impact: "Buen rango para recuperación muscular, claridad mental, piel luminosa y mejor tolerancia al ayuno.",
+      tip: "Aprovecha esta base para cumplir tu meta de pasos y mantener una hora similar esta noche.",
+      extraWater: 0,
+    };
+  }
+  return {
+    tone: "mid" as const,
+    badge: "Descanso prolongado",
+    energy: "Ritmo pausado (~80%)",
+    impact: "Si venías acumulando cansancio, tu cuerpo lo necesitaba. Si te sientes pesada o pesado, muévete suave.",
+    tip: "Empieza con un vaso de agua, luz natural de mañana y 5 minutos de estiramiento.",
+    extraWater: 0,
+  };
+}
+
+export function getWaterFeedback(glasses: number, goal: number) {
+  const safeGoal = Math.max(1, goal);
+  const ratio = glasses / safeGoal;
+  const ml = glasses * 250;
+  const goalMl = safeGoal * 250;
+  const remaining = Math.max(0, safeGoal - glasses);
+
+  if (glasses <= 0) {
+    return {
+      tone: "low" as const,
+      badge: "Sin registros aún",
+      ml,
+      goalMl,
+      remaining,
+      impact: "Un primer vaso activa la digestión, despeja la mente y ayuda a diferenciar sed de hambre.",
+      tip: `Empieza por tu primer vaso (250 ml). Meta del día: ${(goalMl / 1000).toFixed(2)} L.`,
+    };
+  }
+  if (ratio < 0.4) {
+    return {
+      tone: "low" as const,
+      badge: "Arrancando hidratación",
+      ml,
+      goalMl,
+      remaining,
+      impact: "Hidratación baja todavía: en oficina suele sentirse como dolor de cabeza leve o fatiga visual.",
+      tip: `Te faltan ${remaining} ${remaining === 1 ? "vaso" : "vasos"} (${((remaining * 250) / 1000).toFixed(2)} L). Deja una botella visible junto al computador.`,
+    };
+  }
+  if (ratio < 0.75) {
+    return {
+      tone: "mid" as const,
+      badge: "Buen ritmo",
+      ml,
+      goalMl,
+      remaining,
+      impact: "Ya notas mejor foco mental, menos antojos durante el ayuno y apoyo digestivo constante.",
+      tip: `Vas muy bien. Te faltan ${remaining} ${remaining === 1 ? "vaso" : "vasos"} para completar tu meta.`,
+    };
+  }
+  if (ratio < 1) {
+    return {
+      tone: "mid" as const,
+      badge: "¡A un paso de la meta!",
+      ml,
+      goalMl,
+      remaining,
+      impact: "Nivel sólido para tu piel, circulación y energía sostenida en la tarde.",
+      tip: `Solo ${remaining} ${remaining === 1 ? "vaso" : "vasos"} más y cierras tu hidratación al 100%.`,
+    };
+  }
+  return {
+    tone: "great" as const,
+    badge: "¡Meta cumplida!",
+    ml,
+    goalMl,
+    remaining: 0,
+    impact: "Hidratación completa: favorece elasticidad de la piel, concentración, digestión y recuperación.",
+    tip: "Excelente constancia hoy. Sigue escuchando tu sed si hace calor o caminas bastante.",
+  };
+}
+
+export function getRecentDays(state: AppState, count = 7) {
+  const result: { key: string; label: string; isToday: boolean; record: DayRecord }[] = [];
+  const today = new Date();
+  for (let offset = count - 1; offset >= 0; offset -= 1) {
+    const date = new Date(today);
+    date.setDate(today.getDate() - offset);
+    const key = localDateKey(date);
+    const shortDay = new Intl.DateTimeFormat("es-CO", { weekday: "short" }).format(date).replace(".", "").slice(0, 3);
+    result.push({
+      key,
+      label: offset === 0 ? "Hoy" : shortDay,
+      isToday: offset === 0,
+      record: normalizeDay(state.days[key]),
+    });
+  }
+  return result;
 }
 
 export function getProtocol(fast: AppState["fast"]) {

@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: mi-ritual-ai
+    runtime: node
+    plan: free
+    buildCommand: ""
+    startCommand: node server/ai-server.mjs
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: "20"
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: ALLOWED_ORIGINS
+        value: https://localhost,capacitor://localhost

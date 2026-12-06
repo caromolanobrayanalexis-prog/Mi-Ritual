@@ -1,9 +1,12 @@
 import { useMemo, useState, type FormEvent } from "react";
 import {
+  Apple,
   Check,
   ChevronDown,
   ChevronRight,
+  Coffee,
   Copy,
+  CupSoda,
   MessageCircle,
   PackagePlus,
   Plus,
@@ -16,6 +19,7 @@ import {
   Wand2,
   X,
 } from "lucide-react";
+import type { MarketTier } from "../lib/ritual";
 import {
   AISLES,
   BASIC_IDS,
@@ -25,12 +29,15 @@ import {
   buildWhatsAppUrl,
   formatCop,
   formatWhatsAppMarketMessage,
+  getItemPriceCop,
   matchCatalogItem,
   partitionRecipes,
   recipeName,
   suggestMissingIngredients,
   summarizeMarketCosts,
   type PantryIngredient,
+  type RecipeKind,
+  type SuggestedPlanId,
 } from "../lib/pantry";
 
 type Props = {
@@ -41,12 +48,14 @@ type Props = {
   marketPlan: { id: string; source?: string }[];
   marketCustom: { id: string; n: string; a: string; q: string; cop: number }[];
   marketPrices: Record<string, number>;
+  marketTier: MarketTier;
+  onMarketTier: (tier: MarketTier) => void;
   onAddToPantry: (name: string, aisle: string) => void;
   onRemoveFromPantry: (id: string) => void;
   onAddBasics: () => void;
   onToggleRecipe: (key: string) => void;
   onPlanMarketItems: (ids: string[], source: string) => void;
-  onApplySuggestedPlan: (planId: "esencial" | "completo") => void;
+  onApplySuggestedPlan: (planId: SuggestedPlanId) => void;
   onAddCustomMarketItem: (name: string, aisle: string, cop: number) => void;
   onUpdateMarketPrice: (id: string, cop: number) => void;
   onToggleMarket: (id: string) => void;
@@ -58,6 +67,16 @@ type Props = {
   onOpenRecipe: (key: string) => void;
   onAddRecipeToDay: (key: string) => void;
 };
+
+const QUICK_FRUITS_DRINKS = ["pina", "mango", "naranja", "papaya", "lulo", "apio", "yogur", "proteina", "chia", "te", "cafe", "mani_crema"];
+
+const IDEA_FILTERS: { id: "all" | RecipeKind; label: string; Icon?: typeof Utensils }[] = [
+  { id: "all", label: "Todo" },
+  { id: "comida", label: "Comidas", Icon: Utensils },
+  { id: "bebida", label: "Jugos y batidos", Icon: CupSoda },
+  { id: "infusion", label: "Para ayuno", Icon: Coffee },
+  { id: "snack", label: "Snacks", Icon: Apple },
+];
 
 function normalizeText(value: string) {
   return value.trim().toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
@@ -71,6 +90,8 @@ export function PantryKitchen({
   marketPlan,
   marketCustom,
   marketPrices,
+  marketTier,
+  onMarketTier,
   onAddToPantry,
   onRemoveFromPantry,
   onAddBasics,
@@ -93,6 +114,8 @@ export function PantryKitchen({
   const [showAllIdeas, setShowAllIdeas] = useState(false);
   const [missingExpanded, setMissingExpanded] = useState(pantry.length === 0);
   const [panelTab, setPanelTab] = useState<"pantry" | "market">("pantry");
+  const [quickGroup, setQuickGroup] = useState<"basicos" | "frutas">("basicos");
+  const [ideaFilter, setIdeaFilter] = useState<"all" | RecipeKind>("all");
   const [onlyPendingWa, setOnlyPendingWa] = useState(false);
   const [editingPriceId, setEditingPriceId] = useState<string | null>(null);
   const [editingPriceValue, setEditingPriceValue] = useState("");
@@ -101,9 +124,18 @@ export function PantryKitchen({
   const [extraCop, setExtraCop] = useState("");
 
   const { ready, almost } = useMemo(() => partitionRecipes(pantry), [pantry]);
+  const filteredReady = useMemo(
+    () => (ideaFilter === "all" ? ready : ready.filter((m) => m.recipe.kind === ideaFilter)),
+    [ready, ideaFilter],
+  );
+  const filteredAlmost = useMemo(
+    () => (ideaFilter === "all" ? almost : almost.filter((m) => m.recipe.kind === ideaFilter)),
+    [almost, ideaFilter],
+  );
+
   const market = useMemo(
-    () => buildMarketList(pantry, selectedRecipes, marketIds, marketPlan, marketCustom, marketPrices),
-    [pantry, selectedRecipes, marketIds, marketPlan, marketCustom, marketPrices],
+    () => buildMarketList(pantry, selectedRecipes, marketIds, marketPlan, marketCustom, marketPrices, marketTier),
+    [pantry, selectedRecipes, marketIds, marketPlan, marketCustom, marketPrices, marketTier],
   );
   const costs = useMemo(() => summarizeMarketCosts(market), [market]);
   const missingSuggestions = useMemo(() => suggestMissingIngredients(pantry), [pantry]);
@@ -115,8 +147,8 @@ export function PantryKitchen({
 
   const whatsappItems = onlyPendingWa && marketChecked < market.length ? market.filter((item) => !item.checked) : market;
   const whatsappText = useMemo(
-    () => formatWhatsAppMarketMessage(whatsappItems, { onlyPending: false, profileName }),
-    [whatsappItems, profileName],
+    () => formatWhatsAppMarketMessage(whatsappItems, { onlyPending: false, profileName, tier: marketTier }),
+    [whatsappItems, profileName, marketTier],
   );
   const whatsappUrl = useMemo(() => buildWhatsAppUrl(whatsappText), [whatsappText]);
 
@@ -140,7 +172,7 @@ export function PantryKitchen({
         onUpdateMarketPrice(matched.id, Math.round(Number(extraCop)));
       }
     } else {
-      const parsedCop = Math.max(0, Math.round(Number(extraCop) || 6000));
+      const parsedCop = Math.max(0, Math.round(Number(extraCop) || 4000));
       onAddCustomMarketItem(extraName.trim(), extraAisle, parsedCop);
     }
     setExtraName("");
@@ -165,18 +197,20 @@ export function PantryKitchen({
       .filter((id) => !pantryIds.has(id))
       .reduce((sum, id) => {
         const item = CATALOG.find((entry) => entry.id === id);
-        return sum + (marketPrices[id] ?? item?.cop ?? 0);
+        if (!item) return sum;
+        return sum + getItemPriceCop(id, item.cop, marketPrices, marketTier);
       }, 0);
   }
 
-  const readyToShow = showAllIdeas ? ready : ready.slice(0, 6);
+  const readyToShow = showAllIdeas ? filteredReady : filteredReady.slice(0, 7);
+  const quickIds = quickGroup === "basicos" ? BASIC_IDS : QUICK_FRUITS_DRINKS;
 
   return (
     <div className="pantry-kitchen">
       <div className="pantry-topline">
         <div>
-          <span className="eyebrow">TU DESPENSA, TUS IDEAS Y TU BOLSILLO</span>
-          <h2>Cocina con lo que tienes o arma tu mercado</h2>
+          <span className="eyebrow">DESPENSA · COMIDAS, JUGOS, BATIDOS Y MERCADO</span>
+          <h2>Cocina y prepara bebidas con lo que tienes</h2>
         </div>
         <div className="pantry-topline-badges">
           <span className="pantry-counter">{pantry.length} {pantry.length === 1 ? "alimento" : "alimentos"} en casa</span>
@@ -188,7 +222,7 @@ export function PantryKitchen({
         </div>
       </div>
       <p className="pantry-intro">
-        Agrega lo que tienes en tu despensa para ver ideas al instante, o pídele a la app una lista para mercar con costo estimado en pesos colombianos (COP) lista para enviar por WhatsApp.
+        Agrega alimentos, frutas o bebidas a tu despensa y obtén ideas al instante (comidas, jugos naturales, batidos verdes, batidos de proteína, infusiones para ayuno y snacks). Precios ajustados a <b>Colombia (Plaza / D1 / Ara)</b>.
       </p>
 
       <div className="pantry-columns">
@@ -210,7 +244,7 @@ export function PantryKitchen({
                   id="pantry-input"
                   value={draft}
                   onChange={(event) => setDraft(event.target.value)}
-                  placeholder="Escribe lo que tienes: huevos, pollo, arroz, lentejas…"
+                  placeholder="Ej: huevos, piña, mango, pollo, proteína, café…"
                   maxLength={48}
                   autoComplete="off"
                 />
@@ -228,21 +262,29 @@ export function PantryKitchen({
                 </div>
               )}
 
-              <div className="pantry-quick-row">
+              <div className="pantry-quick-header">
                 <span>Toque rápido:</span>
-                {BASIC_IDS.map((id) => {
+                <div className="pantry-quick-switch">
+                  <button type="button" className={quickGroup === "basicos" ? "active" : ""} onClick={() => setQuickGroup("basicos")}>Básicos</button>
+                  <button type="button" className={quickGroup === "frutas" ? "active" : ""} onClick={() => setQuickGroup("frutas")}>Frutas y batidos</button>
+                </div>
+              </div>
+              <div className="pantry-quick-row">
+                {quickIds.map((id) => {
                   const item = CATALOG.find((entry) => entry.id === id);
                   if (!item || pantry.some((entry) => entry.id === id)) return null;
                   return <button type="button" key={id} className="pantry-quick-chip" onClick={() => onAddToPantry(item.n, item.aisle)}>+ {item.n}</button>;
                 })}
-                {pantry.length === 0 && <button type="button" className="pantry-quick-all" onClick={onAddBasics}>Tengo los básicos</button>}
+                {pantry.length === 0 && quickGroup === "basicos" && (
+                  <button type="button" className="pantry-quick-all" onClick={onAddBasics}>Tengo los básicos</button>
+                )}
               </div>
 
               {pantry.length === 0 ? (
                 <div className="pantry-empty">
                   <span className="pantry-empty-icon"><ShoppingBasket size={22} /></span>
                   <strong>Tu despensa está vacía</strong>
-                  <p>Escribe arriba los alimentos que ya tienes en casa para ver ideas de comida, o pídele a la app que te arme una lista para ir a mercar.</p>
+                  <p>Agrega incluso una sola fruta (como mango, naranja o limón) o tus comidas de casa para ver recetas, jugos y batidos al instante.</p>
                   <button
                     type="button"
                     className="button button-primary"
@@ -251,7 +293,7 @@ export function PantryKitchen({
                       setPanelTab("market");
                     }}
                   >
-                    <Wand2 size={15} /> Ayúdame a mercar (con precios COP)
+                    <Wand2 size={15} /> Ayúdame a mercar (precios COP)
                   </button>
                 </div>
               ) : (
@@ -267,9 +309,9 @@ export function PantryKitchen({
                     ))}
                   </ul>
                   <div className="pantry-footer-bar">
-                    <span>¿Vas a hacer mercado?</span>
+                    <span>¿Te toca hacer mercado?</span>
                     <button type="button" className="text-button" onClick={() => setPanelTab("market")}>
-                      Ir a mi lista y precios COP <ChevronRight size={14} />
+                      Armar lista y ver COP <ChevronRight size={14} />
                     </button>
                   </div>
                 </>
@@ -281,11 +323,16 @@ export function PantryKitchen({
                 <div className="market-helper-head">
                   <Wand2 size={15} />
                   <div>
-                    <strong>¿Quieres que la app te arme el mercado?</strong>
-                    <small>Solo agrega lo que aún no tienes en tu despensa, con estimado en pesos colombianos.</small>
+                    <strong>¿Quieres que la app te ayude a mercar?</strong>
+                    <small>Elige un plan y solo agregamos lo que aún no tienes en tu despensa.</small>
                   </div>
                 </div>
-                <div className="market-plan-buttons">
+                <div className="market-tier-switch" role="group" aria-label="Referencia de precios">
+                  <span>Precios tipo:</span>
+                  <button type="button" className={marketTier === "economico" ? "active" : ""} onClick={() => onMarketTier("economico")}>Plaza / D1 / Ara</button>
+                  <button type="button" className={marketTier === "supermercado" ? "active" : ""} onClick={() => onMarketTier("supermercado")}>Supermercado</button>
+                </div>
+                <div className="market-plan-buttons market-plan-three">
                   {SUGGESTED_MARKET_PLANS.map((plan) => {
                     const missingCount = plan.ids.filter((id) => !pantryIds.has(id)).length;
                     const planCop = estimatePlanCost(plan.ids);
@@ -298,7 +345,7 @@ export function PantryKitchen({
                         onClick={() => onApplySuggestedPlan(plan.id)}
                       >
                         <strong>{plan.title}</strong>
-                        <small>{missingCount === 0 ? "Ya tienes todo en casa" : `${missingCount} productos · ~${formatCop(planCop)} COP`}</small>
+                        <small>{missingCount === 0 ? "Ya lo tienes todo" : `${missingCount} ítems · ~${formatCop(planCop)}`}</small>
                       </button>
                     );
                   })}
@@ -309,24 +356,22 @@ export function PantryKitchen({
                 <div className="pantry-empty">
                   <span className="pantry-empty-icon"><Wallet size={22} /></span>
                   <strong>Aún no tienes productos por comprar</strong>
-                  <p>Pulsa uno de los planes de arriba, agrega los faltantes de una receta o escribe abajo cualquier producto.</p>
+                  <p>Toca uno de los planes de arriba, agrega los faltantes de cualquier comida o batido, o escribe abajo lo que necesites.</p>
                 </div>
               ) : (
                 <>
                   <div className="market-budget-card" aria-live="polite">
                     <div className="market-budget-top">
                       <div>
-                        <span className="eyebrow">ESTIMADO EN PESOS COLOMBIANOS</span>
+                        <span className="eyebrow">ESTIMADO · {marketTier === "economico" ? "PLAZA / D1 / ARA" : "SUPERMERCADO"}</span>
                         <strong className="market-total-cop">~{formatCop(costs.totalCop)} <small>COP</small></strong>
                         <span className="market-range-cop">
-                          Rango aprox.: {formatCop(costs.lowRangeCop)} – {formatCop(costs.highRangeCop)} COP (D1, Ara, Éxito o plaza)
+                          Rango aprox.: {formatCop(costs.lowRangeCop)} – {formatCop(costs.highRangeCop)} COP (toca cualquier precio para ajustarlo)
                         </span>
                       </div>
-                      {market.length > 0 && (
-                        <button type="button" className="market-clear-btn" onClick={onClearMarket} title="Vaciar toda la lista">
-                          Vaciar
-                        </button>
-                      )}
+                      <button type="button" className="market-clear-btn" onClick={onClearMarket} title="Vaciar toda la lista">
+                        Vaciar
+                      </button>
                     </div>
 
                     <div className="market-budget-split">
@@ -341,7 +386,7 @@ export function PantryKitchen({
                         target="_blank"
                         rel="noopener noreferrer"
                       >
-                        <MessageCircle size={16} /> Enviar lista por WhatsApp
+                        <MessageCircle size={16} /> Enviar por WhatsApp
                       </a>
                       <button
                         type="button"
@@ -369,20 +414,20 @@ export function PantryKitchen({
                           checked={onlyPendingWa}
                           onChange={(event) => setOnlyPendingWa(event.target.checked)}
                         />
-                        <span>Enviar por WhatsApp solo lo que falta comprar ({market.length - marketChecked})</span>
+                        <span>Enviar solo lo que falta comprar ({market.length - marketChecked})</span>
                       </label>
                     )}
                   </div>
 
                   <div className="market-progress-line">
-                    <span>Toca el precio de cualquier producto si quieres ajustarlo</span>
+                    <span>Marca lo que vayas metiendo al carrito</span>
                     <button
                       type="button"
                       className="text-button"
                       onClick={() => onSendCheckedToPantry(checkedItems.map((item) => item.id))}
                       disabled={marketChecked === 0}
                     >
-                      <PackagePlus size={14} /> Ya lo compré → pasar a despensa ({marketChecked})
+                      <PackagePlus size={14} /> Ya lo compré → a despensa ({marketChecked})
                     </button>
                   </div>
 
@@ -416,7 +461,7 @@ export function PantryKitchen({
                                 <input
                                   type="number"
                                   min="0"
-                                  step="500"
+                                  step="200"
                                   className="market-price-input"
                                   value={editingPriceValue}
                                   onChange={(event) => setEditingPriceValue(event.target.value)}
@@ -433,7 +478,7 @@ export function PantryKitchen({
                                   type="button"
                                   className="market-price-pill"
                                   onClick={() => startEditPrice(item.id, item.cop)}
-                                  title="Toca para ajustar el precio en pesos colombianos"
+                                  title="Toca para ajustar el precio en COP"
                                 >
                                   ~{formatCop(item.cop)}
                                 </button>
@@ -459,7 +504,7 @@ export function PantryKitchen({
                 <input
                   value={extraName}
                   onChange={(event) => setExtraName(event.target.value)}
-                  placeholder="Agregar otro producto (ej. café, limón…)"
+                  placeholder="Otro producto (ej. cilantro, canela…)"
                   maxLength={44}
                 />
                 <select value={extraAisle} onChange={(event) => setExtraAisle(event.target.value)} aria-label="Pasillo">
@@ -485,27 +530,61 @@ export function PantryKitchen({
         <section className="ideas-card">
           <div className="ideas-heading">
             <div>
-              <span className="eyebrow">IDEAS PARA COMER BIEN</span>
+              <span className="eyebrow">COMIDAS, BEBIDAS Y SNACKS</span>
               <h3>
                 {pantry.length === 0
                   ? "Aún no hay ideas (despensa vacía)"
                   : ready.length > 0
-                    ? `Puedes preparar ${ready.length} ${ready.length === 1 ? "plato hoy" : "platos hoy"}`
+                    ? `Puedes preparar ${ready.length} ${ready.length === 1 ? "opción hoy" : "opciones hoy"}`
                     : "Te falta 1 o 2 ingredientes"}
               </h3>
             </div>
             <span className="ideas-spark"><Sparkles size={18} /></span>
           </div>
 
+          <div className="idea-filter-bar" role="tablist" aria-label="Filtrar ideas por tipo">
+            {IDEA_FILTERS.map((filter) => {
+              const Icon = filter.Icon;
+              const count = filter.id === "all" ? ready.length : ready.filter((m) => m.recipe.kind === filter.id).length;
+              return (
+                <button
+                  key={filter.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={ideaFilter === filter.id}
+                  className={`idea-filter-pill ${ideaFilter === filter.id ? "active" : ""}`}
+                  onClick={() => {
+                    setIdeaFilter(filter.id);
+                    setShowAllIdeas(false);
+                  }}
+                >
+                  {Icon && <Icon size={12} />}
+                  <span>{filter.label}</span>
+                  {pantry.length > 0 && count > 0 && <b>{count}</b>}
+                </button>
+              );
+            })}
+          </div>
+
           {pantry.length === 0 ? (
             <div className="ideas-empty">
               <strong>Sin alimentos en tu despensa no hay ideas.</strong>
-              <p>Apenas escribas lo que tienes en casa, aquí aparecerán platos reales que puedes cocinar. Y si aún no has mercado, abre abajo las ideas sugeridas para armar tu compra.</p>
+              <p>Escribe lo que tienes en casa (comidas, frutas, café, té o proteína) y aquí saldrán platos, jugos, batidos verdes y snacks. Si aún no has mercado, abre abajo para armar tu lista.</p>
             </div>
-          ) : ready.length === 0 ? (
+          ) : filteredReady.length === 0 ? (
             <div className="ideas-empty">
-              <strong>Con lo que tienes todavía falta completar un plato.</strong>
-              <p>Mira abajo qué ingrediente te falta comprar (con precio aproximado en COP) o agrega otro alimento que ya tengas en casa.</p>
+              <strong>
+                {ideaFilter === "all"
+                  ? "Con lo que tienes todavía falta completar una receta."
+                  : "Todavía no tienes los ingredientes para esta categoría."}
+              </strong>
+              <p>
+                {ideaFilter === "bebida"
+                  ? "Agrega frutas (piña, mango, naranja, lulo, papaya) o espinaca/yogur para ver jugos y batidos verdes o de proteína."
+                  : ideaFilter === "infusion"
+                    ? "Agrega café, té verde, aromática o limón para ver bebidas que no rompen tu ayuno."
+                    : "Mira abajo qué te falta agregar al mercado (con precio aproximado en COP) o cambia a “Todo”."}
+              </p>
             </div>
           ) : (
             <>
@@ -513,46 +592,54 @@ export function PantryKitchen({
                 {readyToShow.map(({ recipe }) => (
                   <article className="idea-row idea-row-clean" key={recipe.key}>
                     <button type="button" className="idea-copy" onClick={() => onOpenRecipe(recipe.key)}>
-                      <span className="idea-category">{recipe.c}</span>
+                      <div className="idea-tag-line">
+                        <span className={`idea-category kind-${recipe.kind}`}>{recipe.c}</span>
+                        {recipe.badge && (
+                          <span className={`idea-badge ${recipe.fastSafe ? "is-fast-safe" : ""}`}>
+                            {recipe.badge}
+                          </span>
+                        )}
+                      </div>
                       <strong>{recipe.t}</strong>
-                      <small>{recipe.time} min <span>·</span> ~{recipe.k} kcal <span>·</span> {recipe.p} proteína <span>·</span> Ver receta <ChevronRight size={12} /></small>
-                      <em>En tu despensa: {recipe.r.map((id) => recipeName(id)).join(", ")}</em>
+                      <small>{recipe.time} min <span>·</span> ~{recipe.k} kcal <span>·</span> {recipe.p} prot <span>·</span> Ver preparación <ChevronRight size={12} /></small>
+                      <em>Con lo que tienes: {recipe.r.map((id) => recipeName(id)).join(", ")}</em>
                     </button>
-                    <button type="button" className="recipe-add" onClick={() => onAddRecipeToDay(recipe.key)} title="Sumar a mis comidas de hoy" aria-label={`Registrar ${recipe.t} en mi día`}>
+                    <button type="button" className="recipe-add" onClick={() => onAddRecipeToDay(recipe.key)} title="Sumar a mi día" aria-label={`Registrar ${recipe.t} en mi día`}>
                       <Plus size={16} />
                     </button>
                   </article>
                 ))}
               </div>
-              {ready.length > 6 && (
+              {filteredReady.length > 7 && (
                 <button type="button" className="ideas-more" onClick={() => setShowAllIdeas((value) => !value)}>
-                  {showAllIdeas ? "Ver menos" : `Ver ${ready.length - 6} ideas más`} <ChevronDown size={15} className={showAllIdeas ? "rotated" : ""} />
+                  {showAllIdeas ? "Ver menos" : `Ver ${filteredReady.length - 7} opciones más`} <ChevronDown size={15} className={showAllIdeas ? "rotated" : ""} />
                 </button>
               )}
             </>
           )}
 
-          {almost.length > 0 && (
+          {filteredAlmost.length > 0 && (
             <div className={`ideas-missing ${missingExpanded ? "expanded" : ""}`}>
               <button type="button" className="ideas-missing-toggle" onClick={() => setMissingExpanded((value) => !value)} aria-expanded={missingExpanded}>
                 <span>
-                  {pantry.length === 0 ? "Ideas para armar tu mercado" : "Casi lo tienes · agrega lo que falta al mercado"}
-                  <small>{almost.length} ideas</small>
+                  {pantry.length === 0 ? "Ideas saludables para armar tu mercado" : "Casi lo tienes · agrega lo que falta"}
+                  <small>{filteredAlmost.length} opciones</small>
                 </span>
                 <ChevronDown size={16} className={missingExpanded ? "rotated" : ""} />
               </button>
               {missingExpanded && (
                 <>
                   <ul className="ideas-missing-list">
-                    {almost.slice(0, 8).map(({ recipe, missing }) => {
+                    {filteredAlmost.slice(0, 8).map(({ recipe, missing }) => {
                       const selected = selectedRecipes.includes(recipe.key) || missing.every((id) => marketIdSet.has(id));
                       const missingCop = missing.reduce((sum, id) => {
                         const cat = CATALOG.find((entry) => entry.id === id);
-                        return sum + (marketPrices[id] ?? cat?.cop ?? 0);
+                        return sum + (cat ? getItemPriceCop(id, cat.cop, marketPrices, marketTier) : 0);
                       }, 0);
                       return (
                         <li key={recipe.key}>
                           <div onClick={() => onOpenRecipe(recipe.key)} style={{ cursor: "pointer" }}>
+                            <span className="missing-cat">{recipe.c}</span>
                             <strong>{recipe.t}</strong>
                             <small>Falta: {missing.map((id) => recipeName(id)).join(", ")} · ~{formatCop(missingCop)} COP</small>
                           </div>
@@ -568,7 +655,7 @@ export function PantryKitchen({
                               }
                             }}
                           >
-                            {selected ? "En tu lista" : "+ Al mercado"}
+                            {selected ? "En lista ✓" : "+ Al mercado"}
                           </button>
                         </li>
                       );
@@ -576,12 +663,13 @@ export function PantryKitchen({
                   </ul>
                   {missingSuggestions.length > 0 && (
                     <div className="ideas-missing-suggest">
-                      <span>Compras clave que desbloquean más platos:</span>
+                      <span>Compras económicas que desbloquean más platos y bebidas:</span>
                       <div className="pantry-suggest-chips">
                         {missingSuggestions.map((id) => {
                           const item = CATALOG.find((entry) => entry.id === id);
                           if (!item) return null;
                           const inMarket = marketIdSet.has(id);
+                          const price = getItemPriceCop(id, item.cop, marketPrices, marketTier);
                           return (
                             <button
                               type="button"
@@ -592,7 +680,7 @@ export function PantryKitchen({
                                 setPanelTab("market");
                               }}
                             >
-                              {inMarket ? "✓ " : "+ "}{item.n} · ~{formatCop(marketPrices[id] ?? item.cop)}
+                              {inMarket ? "✓ " : "+ "}{item.n} · ~{formatCop(price)}
                             </button>
                           );
                         })}

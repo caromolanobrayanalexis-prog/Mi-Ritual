@@ -29,7 +29,7 @@ test("forwards only the selected image and returns structured advice", async () 
   const originalFetch = globalThis.fetch;
   try {
     globalThis.fetch = async (url, options) => {
-      assert.match(url, /gemini-2\.5-flash-lite:generateContent$/);
+      assert.match(url, /gemini-3\.5-flash-lite:generateContent$/);
       assert.equal(options.headers["x-goog-api-key"], "private-test-key");
       const upstream = JSON.parse(options.body);
       assert.equal(upstream.contents[0].parts[1].inlineData.data, "Zm9v");
@@ -69,6 +69,60 @@ test("forwards optional ingredients photo and enforces allergy precaution", asyn
     const body = await response.json();
     assert.equal(body.verdict, "precaucion");
     assert.match(body.caution, /leche/i);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("falls back to gemini-2.5-flash-lite if primary model returns 404", async () => {
+  const originalFetch = globalThis.fetch;
+  const called = [];
+  try {
+    globalThis.fetch = async (url) => {
+      called.push(url);
+      if (url.includes("gemini-3.5-flash-lite")) {
+        return new Response("not found", { status: 404 });
+      }
+      return new Response(
+        JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify({ name: "Ensalada", verdict: "bien", summary: "Fresca", visible: ["lechuga"] }) }] } }] }),
+        { status: 200 },
+      );
+    };
+    const response = await onRequestPost({
+      request: request({ kind: "plate", image: "data:image/jpeg;base64,Zm9v" }),
+      env: { GEMINI_API_KEY: "private-test-key" },
+    });
+    assert.equal(response.status, 200);
+    assert.equal(called.length, 2);
+    assert.match(called[1], /gemini-2\.5-flash-lite/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("supports AQ. Vertex AI Express fallback when AI Studio returns 403", async () => {
+  const originalFetch = globalThis.fetch;
+  const called = [];
+  try {
+    globalThis.fetch = async (url) => {
+      called.push(url);
+      if (url.includes("generativelanguage.googleapis.com")) {
+        return new Response("forbidden", { status: 403 });
+      }
+      return new Response(
+        JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify({ name: "Pollo y arroz", verdict: "bien", summary: "Equilibrado", visible: ["pollo", "arroz"], calories: 480, protein: 36, carbs: 45, fat: 12 }) }] } }] }),
+        { status: 200 },
+      );
+    };
+    const response = await onRequestPost({
+      request: request({ kind: "plate", image: "data:image/jpeg;base64,Zm9v" }),
+      env: { GEMINI_API_KEY: "AQ.example-test-token-only" },
+    });
+    assert.equal(response.status, 200);
+    assert.ok(called.some((u) => u.includes("aiplatform.googleapis.com")));
+    const body = await response.json();
+    assert.equal(body.protein, 36);
+    assert.equal(body.carbs, 45);
   } finally {
     globalThis.fetch = originalFetch;
   }

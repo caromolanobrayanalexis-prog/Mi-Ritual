@@ -28,8 +28,12 @@ La aplicación funciona sin servidor para hábitos, recetas, estimaciones manual
 
 El endpoint está en `functions/api/analyze.js` (Cloudflare Pages Functions). Se necesita una clave de Gemini para que se puedan analizar imágenes; no está incluida en el repositorio ni debe ponerse en `VITE_` o en el código cliente.
 
-1. Publica este repositorio como proyecto Cloudflare Pages con comando `npm run build`, directorio de salida `dist` y directorio de funciones `functions/` en la raíz. La función se expone en `https://TU-DOMINIO/api/analyze`.
-2. En Cloudflare Pages, configura `GEMINI_API_KEY` como secreto cifrado del entorno. La función utiliza el modelo `gemini-2.5-flash-lite` y no almacena las fotos.
+- **Sin desplegar servidor (directo en la app):** toca **Activar Gemini IA** en el escáner y pega una clave gratuita de Google AI Studio (`aistudio.google.com/apikey`). Se guarda solo en tu dispositivo. Sin clave ni servidor, las etiquetas usan lectura OCR local (`tesseract.js`) y los platos usan revisión visual local.
+- **Servidor Node.js incluido (`server/ai-server.mjs` + `render.yaml`):** listo para desplegar gratis en **Render**, Railway o Fly.io (ver `.env.example`) y que **todos tus usuarios tengan IA automática sin escribir ninguna clave**. Compatible con las nuevas claves `AQ.Ab...` de Google AI Studio y Vertex AI Express (usa `GEMINI_API_KEY` como variable secreta del servidor y opcionalmente `GEMINI_BASE_URL=https://aiplatform.googleapis.com`).
+  - En local: `GEMINI_API_KEY="tu_clave_privada" node server/ai-server.mjs` (`GET /api/health` y `POST /api/analyze`).
+- **O en Cloudflare Pages:**
+1. Publica este repositorio con comando `npm run build`, directorio de salida `dist` y directorio de funciones `functions/` en la raíz. La función se expone en `https://TU-DOMINIO/api/analyze`.
+2. Configura `GEMINI_API_KEY` como **secreto cifrado** del entorno (nunca en el código cliente). Usa `gemini-3.5-flash-lite` (con respaldo automático a `gemini-2.5-flash-lite`) y soporta claves `AQ.Ab...` tanto en AI Studio como en Vertex AI Express. No almacena las fotos.
 3. Para la app móvil o un dominio web personalizado, crea un archivo `.env.local` en la raíz antes de compilar con `VITE_AI_API_URL=https://TU-DOMINIO/api/analyze`. En dominios `*.pages.dev` se usa `/api/analyze` automáticamente. Esa URL es pública, pero **la clave secreta no**. En Pages configura además `ALLOWED_ORIGINS=https://localhost,capacitor://localhost` para que Android e iOS puedan llamar al endpoint. Añade cualquier otro origen permitido de manera explícita.
 4. Activa límites de peticiones en Cloudflare/WAF y controla los costos antes de hacer público el servicio. El control de origen no equivale a autenticación ni protege el presupuesto ante clientes que no son navegadores.
 
